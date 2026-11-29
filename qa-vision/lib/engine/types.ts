@@ -21,6 +21,15 @@ export type Category =
   | 'Safety'
   | 'Navigation';
 
+/** What Live Comparison checks: the Two Screen options, plus two only a live page can answer. */
+export type LiveScope = 'data_text' | 'images_diagrams' | 'css_styling' | 'alignment_layout' | 'form_states' | 'network_console' | 'accessibility';
+export interface LiveBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export type Severity = 'low' | 'medium' | 'high' | 'critical';
 
 /** Advisory AI analysis; never alters Finding.classification. */
@@ -39,6 +48,30 @@ export interface AiAnalysis {
   generatedAt: string;
 }
 
+/** A finding of the latest step, with its place in that step's screenshots. */
+export interface LiveStepFinding {
+  id: string;
+  scope?: LiveScope;
+  devBox: LiveBox | null;
+  prodBox: LiveBox | null;
+}
+/** Outcome of one live comparison (all differences present now, not only new ones). */
+export interface LiveStep {
+  steps: string[];
+  stamp: number;
+  page: string;
+  /** false: DEV and PROD were on different pages, nothing was compared. */
+  comparable: boolean;
+  scope: LiveScope[];
+  findings: LiveStepFinding[];
+  matched: number;
+  added: number;
+  suppressed: number;
+  devShot?: string;
+  prodShot?: string;
+  notes: string[];
+}
+
 export interface FindingDraft {
   type: Category;
   component: string;
@@ -52,6 +85,11 @@ export interface FindingDraft {
   devSelector?: string;
   prodSelector?: string;
   ruleApplied?: string | null;
+  /** Live Comparison option that produced the finding. */
+  scope?: LiveScope;
+  /** Where it is in the step's DEV / PROD screenshot (null = not in the visible part). */
+  devBox?: LiveBox | null;
+  prodBox?: LiveBox | null;
 }
 
 export interface Finding extends FindingDraft {

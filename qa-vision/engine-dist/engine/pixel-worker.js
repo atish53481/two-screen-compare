@@ -7,8 +7,14 @@ Object.defineProperty(exports, "__esModule", { value: true });
  */
 const worker_threads_1 = require("worker_threads");
 const pixel_diff_1 = require("./pixel-diff");
+const live_regions_1 = require("./live-regions");
 const toBuffer = (u) => Buffer.from(u.buffer, u.byteOffset, u.byteLength);
 worker_threads_1.parentPort?.on('message', (msg) => {
+    // {id, kind: 'regions', a, b, read}: the live Images & Diagrams check
+    if (msg.kind === 'regions') {
+        (0, live_regions_1.compareRegions)(toBuffer(msg.a), toBuffer(msg.b), msg.read).then((result) => worker_threads_1.parentPort.postMessage({ id: msg.id, result }), (e) => worker_threads_1.parentPort.postMessage({ id: msg.id, error: String(e?.message || e) }));
+        return;
+    }
     try {
         const result = (0, pixel_diff_1.diffPixels)(toBuffer(msg.a), toBuffer(msg.b), msg.threshold);
         const transfer = result.overlayPng ? [result.overlayPng.buffer] : [];

@@ -3,6 +3,7 @@ import comparisonEngine, { validateTargetUrl } from '@/lib/playwright';
 import { requireJson } from '@/lib/http-guards';
 import { profileManager } from '@/lib/profile-manager';
 import { getDataDir, resolveSessionLogin } from '@/lib/engine/secrets';
+import { DEFAULT_LIVE_SCOPE, sanitizeLiveScope } from '@/lib/engine/live-compare';
 
 export async function POST(request: NextRequest) {
   try {
@@ -22,6 +23,7 @@ export async function POST(request: NextRequest) {
       capture,
       paused,
       profileId,
+      scope,
     } = body;
 
     switch (action) {
@@ -90,6 +92,7 @@ export async function POST(request: NextRequest) {
             apiChecks: Array.isArray(profile?.apiChecks) ? profile.apiChecks : undefined,
             dbChecks: Array.isArray(profile?.dbChecks) ? profile.dbChecks : undefined,
             profileId: typeof profileId === 'string' ? profileId : undefined,
+            scope: sanitizeLiveScope(scope)?.length ? sanitizeLiveScope(scope)! : DEFAULT_LIVE_SCOPE,
             login,
             loginCredentials,
           }
@@ -137,6 +140,15 @@ export async function POST(request: NextRequest) {
         const r = await comparisonEngine.startComparison(sessionId);
         const status = r.status === 'ok' ? 200 : r.status === 'not-found' ? 404 : 409;
         return NextResponse.json({ ...r, success: r.ok, error: r.ok ? undefined : r.message }, { status });
+      }
+
+      case 'scope': {
+        const next = sanitizeLiveScope(scope);
+        if (!sessionId || !next || !next.length) {
+          return NextResponse.json({ success: false, error: 'sessionId and at least one valid option are required' }, { status: 400 });
+        }
+        const r = comparisonEngine.setScope(sessionId, next);
+        return NextResponse.json({ success: r.ok, error: r.ok ? undefined : r.message, scope: next }, { status: r.ok ? 200 : 404 });
       }
 
       case 'resync': {

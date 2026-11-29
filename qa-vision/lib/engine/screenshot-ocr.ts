@@ -22,6 +22,13 @@ export interface OcrWord {
   /** 0-100 */
   conf: number;
   bbox: ShotRect;
+  /** Known only when the text comes from a live page: the block it belongs to, its label/column, its developer-given name. */
+  cell?: number;
+  /** Dialog or other overlay it belongs to (0 = the page), and whether it is a table column header. */
+  layer?: number;
+  head?: boolean;
+  field?: string;
+  id?: string;
 }
 export interface OcrLine {
   words: OcrWord[];

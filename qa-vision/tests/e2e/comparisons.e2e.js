@@ -71,7 +71,7 @@ runSuite('Comparisons', async ({ check }) => {
     await idle(C);
     check('budget exceeded is logged', C.logs.some((l) => /Comparison budget exceeded/.test(l.action)));
     check('text findings still recorded when budget exceeded', C.mismatches.some((x) => x.type === 'Text'));
-    check('no structural findings when budget exceeded', !C.mismatches.some((x) => ['DOM', 'CSS', 'Layout', 'Accessibility', 'Network', 'Console'].includes(x.type)));
+    check('no structural findings when budget exceeded', !C.mismatches.some((x) => ['DOM', 'CSS', 'Layout', 'Accessibility'].includes(x.type)) /* network and console do not depend on reading the pages */);
     check('logs drained in place', refs[0] === C.netLog.dev && refs[1] === C.netLog.prod && refs[2] === C.runtimeLog.dev && refs[3] === C.runtimeLog.prod && refs.every((r) => r.length === 0));
   } finally {
     delete process.env.QA_VISION_COMPARE_BUDGET_MS;

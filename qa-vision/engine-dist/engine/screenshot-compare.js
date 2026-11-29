@@ -804,7 +804,9 @@ async function compareRaw(dev0, prod0, opts = {}) {
     let read = null;
     let T = null;
     // skip the (slow) read when the answer will be "choose an alignment" anyway
-    if (ocrUsable && (sameSize || alignment !== 'none' || !pixelScopes)) {
+    if (opts.read)
+        read = { od: opts.read.dev, op: opts.read.prod };
+    else if (ocrUsable && (sameSize || alignment !== 'none' || !pixelScopes)) {
         try {
             const od = await (0, screenshot_ocr_1.ocrImage)(dev0);
             const op = await (0, screenshot_ocr_1.ocrImage)(prod0);

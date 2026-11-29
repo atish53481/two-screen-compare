@@ -10,6 +10,7 @@ You click and type in a DEV browser window. QA Vision captures each action, find
 
 ## Contents
 
+- [**Workflow guide**: how every feature works, technology, AI and token use](docs/WORKFLOW.md)
 - [Quick start](#quick-start)
 - [How a comparison works](#how-a-comparison-works)
 - [What works today](#what-works-today)
@@ -61,7 +62,7 @@ The sample apps are optional **test fixtures** with deliberate differences (bann
 1. **Profiles tab.** Create or select a profile with a DEV URL, PROD URL, labels, PROD safety policy, safety allowlist and ignore rules. Click **Save Profile**.
 2. **Launch Environments.** QA Vision starts two isolated Chromium browsers (headless, no extra windows) and streams both into the **Live Comparison** tab. Cookies, storage and logins are fully isolated between them.
 3. **Work in the DEV pane of Live Comparison.** Click it to focus, then click, scroll and type as in a normal page (paste works too). Your input goes to the DEV browser; once you press **Start Comparison**, each click, typed value, dropdown change and navigation is replayed in PROD, in order. The PROD pane is view-only.
-4. After each step (or burst of steps), QA Vision captures both screens. It compares visible text and screenshot pixels, then records findings with evidence: DEV, PROD and diff screenshots.
+4. After each step (or burst of steps), QA Vision makes a **Two Screen comparison of the two live pages** with the options you select (Data & Text by default; Images, CSS, Alignment, Form states, Network & Console and Accessibility on request). Text is read from the pages themselves, so values are exact. The result shows both screens with numbered boxes. See the [workflow guide](docs/WORKFLOW.md#43-what-is-compared-the-two-screen-options-live).
 5. **Pause / Resume, Resynchronize Browsers, Stop** in the sidebar.
    - *Resync* moves PROD to the page matching DEV's current URL and re-runs the comparison. It does not copy in-page state such as typed values or open dialogs.
    - *Stop* waits for in-flight work, then closes the browsers. Results stay on screen.

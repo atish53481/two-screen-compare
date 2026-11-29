@@ -163,6 +163,11 @@ export function extractPageSnapshot(arg: ExtractArg): PageSnapshot {
       }
       attrs[a] = v;
     }
+    // the live state, not the initial attribute
+    if (tag === 'input' && /^(checkbox|radio)$/.test((el as HTMLInputElement).type)) {
+      if ((el as HTMLInputElement).checked) attrs.checked = '';
+      else delete attrs.checked;
+    }
     const tabIndex = (el as HTMLElement).tabIndex;
     const path = pathOf(el);
     return {

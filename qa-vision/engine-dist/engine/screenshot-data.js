@@ -245,7 +245,10 @@ function buildRows(lines) {
         .sort((a, b) => a.box.y + a.box.height / 2 - (b.box.y + b.box.height / 2));
     const groups = [];
     for (const l of sorted) {
-        const g = groups[groups.length - 1];
+        // text of a dialog and of the page behind it are never one row
+        let g = groups[groups.length - 1];
+        if (l.words[0].layer !== undefined)
+            g = groups.filter((q) => q.words[0].layer === l.words[0].layer).pop();
         const cy = l.box.y + l.box.height / 2;
         if (g && Math.abs(cy - (g.box.y + g.box.height / 2)) < Math.max(4, Math.min(l.box.height, g.box.height) * 0.45)) {
             g.words.push(...l.words);
@@ -263,7 +266,9 @@ function buildRows(lines) {
         for (let i = 1; i < words.length; i++) {
             const prev = cur[cur.length - 1];
             const gap = words[i].bbox.x - (prev.bbox.x + prev.bbox.width);
-            if (gap > Math.max(0.8 * h, 6)) {
+            // live pages say where a cell ends; screenshots are split at wide gaps
+            const known = words[i].cell !== undefined && prev.cell !== undefined;
+            if (known ? words[i].cell !== prev.cell : gap > Math.max(0.8 * h, 6)) {
                 segs.push(makeSeg(cur));
                 cur = [words[i]];
             }
@@ -277,6 +282,26 @@ function buildRows(lines) {
                 segs[i + 1].label = segs[i].text.replace(/:$/, '').trim();
         rows.push({ segs, bbox: union(segs.map((s) => s.bbox)), key: null });
     }
+    // live pages: the lines of one wrapped block are one text
+    const blocks = new Map();
+    for (const r of rows) {
+        r.segs = r.segs.filter((s) => {
+            const cell = s.words[0].cell;
+            if (cell === undefined || s.words.some((w) => w.cell !== cell))
+                return true;
+            const first = blocks.get(cell);
+            if (!first || first.row === r) {
+                if (!first)
+                    blocks.set(cell, { seg: s, row: r });
+                return true;
+            }
+            Object.assign(first.seg, makeSeg([...first.seg.words, ...s.words]));
+            return false;
+        });
+    }
+    for (let i = rows.length - 1; i >= 0; i--)
+        if (!rows[i].segs.length)
+            rows.splice(i, 1);
     // row key: a stable visible identifier, else the first cell (tables and lists)
     for (const r of rows) {
         if (r.segs.length < 2)
@@ -298,6 +323,10 @@ function assignFields(rows, lineH) {
                 s.field = s.label;
                 continue;
             }
+            if (s.words[0].field) {
+                s.field = s.words[0].field;
+                continue;
+            }
             let top = row.bbox.y;
             let best = null;
             for (let j = ri - 1; j >= 0; j--) {
@@ -308,8 +337,11 @@ function assignFields(rows, lineH) {
                 if (!labelRow(r) || (r.segs.length === 1 && row.segs.length > 1))
                     continue;
                 const h = r.segs.find((c) => xOverlap(c.bbox, s.bbox) >= 0.3 * Math.min(c.bbox.width, s.bbox.width));
-                if (h)
-                    best = h; // keep walking: the topmost label row of the block is the header
+                // a column header names cells of its own table only (those know it already), an overlay's text only the overlay's
+                if (h && (h.words[0].head || h.words[0].layer !== s.words[0].layer))
+                    continue;
+                if (h && h.text.length <= 48)
+                    best = h; // a sentence is not a label; keep walking: the topmost label row of the block is the header
             }
             if (best && best !== s)
                 s.field = best.text.replace(/:$/, '').trim();
@@ -403,6 +435,52 @@ function diffData(input) {
     let matched = 0;
     let noiseSuppressed = 0;
     const key = (s) => normText(s.text, opts.caseSensitive);
+    // --- live pages: text with the same developer-given name on both sides is the same item, wherever it is
+    {
+        const named = (rows) => {
+            const m = new Map();
+            for (const r of rows)
+                for (const s of r.segs) {
+                    const id = s.words[0].id;
+                    if (id && s.words.every((w) => w.id === id))
+                        m.set(id, [...(m.get(id) || []), { s, r }]);
+                }
+            return m;
+        };
+        const nd = named(devRows), np = named(prodRows);
+        const gone = new Set();
+        for (const [id, a] of nd) {
+            const b = np.get(id);
+            // a name used for several texts (list rows) does not identify one of them; lines of one wrapped block do
+            const one = (xs) => xs.every((x) => x.s.words[0].cell === xs[0].s.words[0].cell);
+            if (!b || !one(a) || !one(b))
+                continue;
+            [...a, ...b].forEach((x) => gone.add(x.s));
+            const dv = a.map((x) => x.s.text).join(' '), pv = b.map((x) => x.s.text).join(' ');
+            const field = a[0].s.field || b[0].s.field;
+            if (valuesEqual(dv, pv, opts, field)) {
+                matched += a.length;
+                continue;
+            }
+            const vt = typeOf(b[0].s, b[0].r) !== 'text' ? typeOf(b[0].s, b[0].r) : typeOf(a[0].s, a[0].r);
+            items.push({
+                kind: 'mismatch', valueType: a.length + b.length > 2 ? 'text' : vt, field, section: null, devValue: dv, prodValue: pv,
+                devBox: union(a.map((x) => x.s.bbox)), prodBox: union(b.map((x) => x.s.bbox)), confidence: 1, record: false,
+                explanation: `Visible ${TYPE_LABEL[vt]}${field ? ` for “${field}”` : ''} differs: PROD shows “${pv}”, DEV shows “${dv}”.`,
+            });
+        }
+        if (gone.size)
+            for (const rows of [devRows, prodRows]) {
+                for (const r of rows)
+                    r.segs = r.segs.filter((x) => !gone.has(x));
+                for (let i = rows.length - 1; i >= 0; i--) {
+                    if (!rows[i].segs.length)
+                        rows.splice(i, 1);
+                    else
+                        rows[i].bbox = union(rows[i].segs.map((x) => x.bbox));
+                }
+            }
+    }
     // --- text whose line breaks moved (font, width, spacing): compared as whole paragraphs, not line by line
     if (opts.matching !== 'strict') {
         const reflow = (0, screenshot_reflow_1.matchReflowed)(devRows, prodRows, opts.caseSensitive);

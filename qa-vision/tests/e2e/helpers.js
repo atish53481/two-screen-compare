@@ -44,6 +44,9 @@ async function idle(session, ms = 15000) {
 async function waitForLoginForm(session) {
   await session.devPage.waitForSelector('[data-testid="login-email"]');
   await session.prodPage.waitForSelector('[data-testid="login-email"]');
+  // typing before React has taken over the form is lost: wait until it has, on both sides
+  for (const page of [session.devPage, session.prodPage])
+    await page.waitForFunction(() => Object.keys(document.querySelector('[data-testid="login-email"]') || {}).some((k) => k.startsWith('__reactProps')), null, { timeout: 15000 });
 }
 
 /** Run a suite body, always closing browsers, and exit with a status code. */

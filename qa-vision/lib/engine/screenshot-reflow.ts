@@ -45,6 +45,8 @@ function nextLine(s: Seg, all: Seg[]): Seg | null {
   let best: Seg | null = null;
   for (const t of all) {
     if (t === s || t.bbox.y <= s.bbox.y) continue;
+    const sc = s.words[0].cell, tc = t.words[0].cell;
+    if (sc !== undefined && tc !== undefined && sc !== tc) continue; // another block of a live page
     const gap = t.bbox.y - (s.bbox.y + s.bbox.height);
     const h = Math.min(s.bbox.height, t.bbox.height);
     if (gap < -0.35 * h || gap > 1.4 * h) continue;

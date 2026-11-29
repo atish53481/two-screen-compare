@@ -162,6 +162,13 @@ function extractPageSnapshot(arg) {
             }
             attrs[a] = v;
         }
+        // the live state, not the initial attribute
+        if (tag === 'input' && /^(checkbox|radio)$/.test(el.type)) {
+            if (el.checked)
+                attrs.checked = '';
+            else
+                delete attrs.checked;
+        }
         const tabIndex = el.tabIndex;
         const path = pathOf(el);
         return {

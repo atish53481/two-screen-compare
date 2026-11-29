@@ -49,8 +49,10 @@ const extract_1 = require("./engine/extract");
 const dom_diff_1 = require("./engine/dom-diff");
 const pixel_diff_1 = require("./engine/pixel-diff");
 const worker_threads_1 = require("worker_threads");
-const css_diff_1 = require("./engine/css-diff");
-const a11y_diff_1 = require("./engine/a11y-diff");
+const live_text_1 = require("./engine/live-text");
+const live_compare_1 = require("./engine/live-compare");
+const live_regions_1 = require("./engine/live-regions");
+const screenshot_compare_1 = require("./engine/screenshot-compare");
 const data_rules_1 = require("./engine/data-rules");
 const runtime_diff_1 = require("./engine/runtime-diff");
 const secrets_1 = require("./engine/secrets");
@@ -383,7 +385,7 @@ function shouldReadJsonBody(url, contentType, contentLengthHeader) {
     if (SKIP_BODY_URL_RE.test(url))
         return false;
     if (contentLengthHeader == null || contentLengthHeader === '')
-        return false; // chunked / unknown: skip
+        return true; // chunked: read only once finished (see below)
     const len = Number(contentLengthHeader);
     return Number.isFinite(len) && len > 0 && len <= 256 * 1024;
 }
@@ -545,6 +547,8 @@ function getPixelWorker() {
             pixelJobs.delete(msg.id);
             if (msg.error || !msg.result)
                 return job.reject(new Error(msg.error || 'pixel worker returned nothing'));
+            if (Array.isArray(msg.result))
+                return job.resolve(msg.result);
             const o = msg.result.overlayPng;
             job.resolve({ ...msg.result, overlayPng: o ? Buffer.from(o.buffer, o.byteOffset, o.byteLength) : undefined });
         });
@@ -563,6 +567,23 @@ function getPixelWorker() {
         pixelWorkerBroken = true;
     }
     return pixelWorker;
+}
+/** Region check for Images & Diagrams on the same worker (it decodes and classifies whole screenshots). */
+async function compareRegionsOffThread(a, b, read) {
+    const w = getPixelWorker();
+    if (w) {
+        try {
+            return await new Promise((resolve, reject) => {
+                const id = ++pixelJobSeq;
+                pixelJobs.set(id, { resolve: (r) => resolve(r), reject });
+                w.postMessage({ id, kind: 'regions', a, b, read });
+            });
+        }
+        catch {
+            /* worker died or failed on this job: do it here instead */
+        }
+    }
+    return (0, live_regions_1.compareRegions)(a, b, read);
 }
 async function diffPixelsOffThread(buf1, buf2, threshold) {
     const w = getPixelWorker();
@@ -681,12 +702,11 @@ function compileIgnoreRules(rules) {
         },
     };
 }
-/** Max time for structural extraction plus diffs on one step. */
 /**
- * Compare depth:
- * - standard (default): text + fonts + field values + images + visual pixels (what Live Comparison needs)
- * - full: also a11y/layout/network/console (QA_VISION_FULL_COMPARE=1 or QA_VISION_COMPARE_MODE=full)
- * - fast: text + visual only (QA_VISION_COMPARE_MODE=fast)
+ * How much work one step may do (what is compared is chosen in the dashboard):
+ * - standard (default)
+ * - full (QA_VISION_COMPARE_MODE=full): more elements, full-page evidence, longer budget
+ * - fast (QA_VISION_COMPARE_MODE=fast): Data & Text, Images and Network only
  */
 function compareMode() {
     const raw = String(process.env.QA_VISION_COMPARE_MODE || '').toLowerCase().trim();
@@ -698,19 +718,19 @@ function compareMode() {
 }
 const fullCompareEnabled = () => compareMode() === 'full';
 const standardCompareEnabled = () => compareMode() !== 'fast';
-/** Font-focused CSS props for standard live compare (fast enough for every step). */
-const LIVE_FONT_STYLE_PROPS = [
-    'font-family',
-    'font-size',
-    'font-weight',
-    'font-style',
-    'color',
-    'text-decoration-line',
-    'line-height',
-];
+/** Words read per page and step. */
+const MAX_LIVE_WORDS = 8000;
+const pathOfUrl = (u) => {
+    try {
+        return new URL(u).pathname.replace(/\/+$/, '') || '/';
+    }
+    catch {
+        return u;
+    }
+};
 const comparisonBudgetMs = () => {
     const n = Number(process.env.QA_VISION_COMPARE_BUDGET_MS);
-    if (Number.isFinite(n) && n >= 500)
+    if (Number.isFinite(n) && n > 0)
         return n;
     const mode = compareMode();
     return mode === 'full' ? 8000 : mode === 'standard' ? 5000 : 2500;
@@ -801,6 +821,8 @@ class QAComparisonEngine {
             prodUrl: urlForLog(s.prodUrl),
             startedAt: s.startedAt,
             outOfSync: s.outOfSync,
+            scope: s.scope,
+            lastStep: s.lastStep,
             logs: s.logs.slice(0, 1000).map((l) => stripShotPaths(l)),
             mismatches: s.mismatches.slice(0, 500).map((m) => stripShotPaths(m)),
         }));
@@ -811,6 +833,14 @@ class QAComparisonEngine {
         const net = { push: (e) => (0, runtime_diff_1.pushCapped)(session.netLog[side], e) };
         const rt = { push: (e) => (0, runtime_diff_1.pushCapped)(session.runtimeLog[side], e) };
         const label = side === 'dev' ? 'DEV' : 'PROD';
+        page.on('request', (r) => {
+            if (/^(xhr|fetch)$/.test(r.resourceType()))
+                session.inflight.set(r, Date.now());
+            if (session.inflight.size > 500)
+                session.inflight.clear();
+        });
+        page.on('requestfinished', (r) => session.inflight.delete(r));
+        page.on('requestfailed', (r) => session.inflight.delete(r));
         // Dedupe noisy block logs (same path failing repeatedly must not flood the timeline).
         const recentBlockKeys = new Map();
         const noteBlock = (text) => {
@@ -840,10 +870,11 @@ class QAComparisonEngine {
                 // await res.body() and could stall DEV (where SPA data APIs + longpolling run after login).
                 if (shouldReadJsonBody(url, contentType, headers['content-length'])) {
                     try {
-                        const body = await Promise.race([
-                            res.body(),
-                            new Promise((r) => setTimeout(() => r(null), 1500)),
-                        ]);
+                        const soon = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), 1500))]);
+                        // never ask for the body of a response that is still streaming, or of a large one
+                        const ended = /^(xhr|fetch)$/.test(req.resourceType()) ? await soon(res.finished().then(() => true, () => false)) : false;
+                        const size = ended ? (await req.sizes()).responseBodySize : Infinity;
+                        const body = ended && size <= 256 * 1024 ? await soon(res.body()) : null;
                         if (body && body.length <= 256 * 1024)
                             json = JSON.parse(body.toString('utf8'));
                     }
@@ -1044,6 +1075,9 @@ class QAComparisonEngine {
             dataRules: opts.dataRules || [],
             apiChecks: opts.apiChecks || [],
             dbChecks: opts.dbChecks || [],
+            scope: opts.scope?.length ? opts.scope : [...live_compare_1.LIVE_SCOPES],
+            textOptions: (0, screenshot_compare_1.sanitizeTextOptions)(opts.text),
+            inflight: new Map(),
             actionQueue: Promise.resolve(),
             pendingActions: 0,
             stepCounter: 0,
@@ -1596,6 +1630,7 @@ class QAComparisonEngine {
           const y = window.scrollY || document.documentElement.scrollTop || 0;
           const key = Math.round(x) + '|' + Math.round(y);
           if (key === lastScrollKey) return;
+          if ((window.__qaVisionOwnScroll || 0) > Date.now()) { lastScrollKey = key; return; }
           lastScrollKey = key;
           emit({ type: 'scroll', x: Math.round(x), y: Math.round(y), isMutation: false });
         } catch (_) {}
@@ -2192,429 +2227,106 @@ class QAComparisonEngine {
             detail: `No PROD element matched (tried ${candidates.map((c) => c.strategy).join(', ')}).`,
         };
     }
-    /** Extract structured, human-readable text/content from a page for exact diffs */
-    async extractPageContent(page) {
-        return page.evaluate((sensitiveSource) => {
-            const texts = [];
-            const fonts = [];
-            const values = [];
-            const images = [];
-            const seen = new Set();
-            const seenFont = new Set();
-            const sensitiveRe = new RegExp(sensitiveSource, 'i');
-            /** Never read the value of password / secret-looking fields into evidence. */
-            const fieldText = (el) => {
-                const input = el;
-                const hay = [el.getAttribute('name'), el.id, el.getAttribute('autocomplete')].join(' ');
-                const isField = /^(input|textarea|select)$/i.test(el.tagName);
-                if (isField && ((input.type || '').toLowerCase() === 'password' || sensitiveRe.test(hay))) {
-                    return input.placeholder ? `${input.placeholder} [value redacted]` : '[sensitive field — value redacted]';
-                }
-                if (isField)
-                    return input.value || input.placeholder || '';
-                return el.getAttribute('placeholder') || el.textContent || '';
-            };
-            const clean = (s) => (s || '')
-                .replace(/([a-z])([A-Z])/g, '$1 $2')
-                .replace(/(\d)([A-Za-z])/g, '$1 $2')
-                .replace(/([A-Za-z])(\d)/g, '$1 $2')
-                .replace(/\$/g, ' $')
-                .replace(/\s+/g, ' ')
-                .trim();
-            const push = (label, text, tag, testId = '') => {
-                const t = clean(text);
-                if (!t || t.length < 1)
-                    return;
-                if (t.length === 1 && !/[0-9a-zA-Z]/.test(t))
-                    return;
-                const key = `${testId || label}|${t}`.toLowerCase();
-                if (seen.has(key))
-                    return;
-                seen.add(key);
-                texts.push({
-                    key: testId || label || tag,
-                    label: label || tag,
-                    text: t.slice(0, 500),
-                    tag,
-                    testId: testId || '',
-                });
-            };
-            document.querySelectorAll('[data-testid]').forEach((el) => {
-                const testId = el.getAttribute('data-testid') || '';
-                push(testId, fieldText(el), el.tagName.toLowerCase(), testId);
+    /** What the live comparison checks from now on. While comparing, the current page is compared again at once. */
+    setScope(sessionId, scope) {
+        const session = this.sessions.get(sessionId);
+        if (!session || !session.isRunning)
+            return { ok: false, message: 'No active session' };
+        if (!scope.length)
+            return { ok: false, message: 'Select at least one option to compare.' };
+        session.scope = scope;
+        this.log(sessionId, `Comparing: ${scope.join(', ')}`, 'OK', 'OK');
+        if (session.phase === 'running' && !session.starting)
+            void this.enqueueTask(sessionId, async () => {
+                if (session.phase === 'running')
+                    await this.compareAfterAction(sessionId, ['options']);
             });
-            const selectors = [
-                'h1', 'h2', 'h3', 'h4', 'button', 'a', 'label', '[role="button"]',
-                'input', 'textarea', 'select', 'p', 'th', 'td', 'li',
-                '.dev-banner', '.prod-banner', '[class*="banner"]',
-            ];
-            document.querySelectorAll(selectors.join(',')).forEach((el, index) => {
-                const tag = el.tagName.toLowerCase();
-                const testId = el.getAttribute('data-testid') || '';
-                if (testId)
-                    return;
-                if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-                    const input = el;
-                    push(input.name || input.id || input.type || `input-${index}`, fieldText(el) || input.name || input.type || '', tag, '');
-                }
-                else {
-                    const text = el.textContent || '';
-                    push(clean(text).slice(0, 40) || `${tag}-${index}`, text, tag, '');
-                }
-            });
-            document.querySelectorAll('div, span').forEach((el) => {
-                const t = clean(el.textContent || '');
-                if (!t || t.length > 40)
-                    return;
-                if (/^\$?[\d,.]+[MkK]?$/.test(t) || /users|revenue|active/i.test(t)) {
-                    push(t.slice(0, 30), t, el.tagName.toLowerCase(), '');
-                }
-            });
-            // Field values (explicit Value category)
-            document.querySelectorAll('input, textarea, select').forEach((el, i) => {
-                const input = el;
-                const hay = [input.name, input.id, input.getAttribute('autocomplete')].join(' ');
-                const type = (input.type || tagOf(el) || '').toLowerCase();
-                const name = input.name || input.id || input.getAttribute('data-testid') || `field-${i}`;
-                let value = '';
-                if (type === 'password' || sensitiveRe.test(hay))
-                    value = input.value ? '[redacted]' : '';
-                else if (type === 'checkbox' || type === 'radio')
-                    value = input.checked ? 'checked' : 'unchecked';
-                else
-                    value = (input.value || '').slice(0, 200);
-                values.push({ key: String(name).slice(0, 80), name: String(name).slice(0, 80), value, inputType: type || 'text' });
-            });
-            function tagOf(el) {
-                return el.tagName.toLowerCase();
-            }
-            // Fonts on visible headings, buttons, labels, and main text
-            const fontSel = 'h1,h2,h3,h4,button,a,label,p,span,th,td,li,[role="button"],[data-testid]';
-            document.querySelectorAll(fontSel).forEach((el, i) => {
-                try {
-                    const he = el;
-                    const rect = he.getBoundingClientRect();
-                    if (rect.width < 4 || rect.height < 4)
-                        return;
-                    const cs = getComputedStyle(he);
-                    if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0)
-                        return;
-                    const text = clean(he.innerText || he.textContent || '').slice(0, 60);
-                    if (!text)
-                        return;
-                    const fontFamily = (cs.fontFamily || '').split(',')[0].replace(/["']/g, '').trim();
-                    const fontSize = cs.fontSize || '';
-                    const fontWeight = cs.fontWeight || '';
-                    const color = cs.color || '';
-                    const key = he.getAttribute('data-testid') ||
-                        he.id ||
-                        `${he.tagName.toLowerCase()}:${text.slice(0, 24)}`;
-                    const sig = `${key}|${fontFamily}|${fontSize}|${fontWeight}|${color}`;
-                    if (seenFont.has(sig))
-                        return;
-                    seenFont.add(sig);
-                    fonts.push({
-                        key: String(key).slice(0, 80),
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        color,
-                    });
-                }
-                catch {
-                    /* ignore */
-                }
-            });
-            // Images (src path + alt) — skip tiny icons / tracking pixels
-            document.querySelectorAll('img').forEach((el, i) => {
-                const img = el;
-                const rect = img.getBoundingClientRect();
-                if (rect.width < 12 || rect.height < 12)
-                    return;
-                let src = img.currentSrc || img.src || img.getAttribute('src') || '';
-                try {
-                    const u = new URL(src, document.baseURI);
-                    src = u.pathname + (u.search ? '?…' : '');
-                }
-                catch {
-                    src = src.split(/[?#]/)[0].slice(-120);
-                }
-                const alt = (img.alt || img.title || '').trim().slice(0, 120);
-                const key = img.getAttribute('data-testid') || img.id || src || `img-${i}`;
-                images.push({
-                    key: String(key).slice(0, 100),
-                    src: src.slice(0, 200),
-                    alt,
-                    w: Math.round(rect.width),
-                    h: Math.round(rect.height),
-                });
-            });
-            return {
-                texts: texts.slice(0, 200),
-                fonts: fonts.slice(0, 80),
-                values: values.slice(0, 80),
-                images: images.slice(0, 40),
-            };
-        }, extract_1.SENSITIVE_FIELD_RE.source);
+        return { ok: true, message: 'Options updated' };
     }
-    diffPageContent(devPackOrItems, prodPackOrItems) {
-        const emptyPack = { texts: [], fonts: [], values: [], images: [] };
-        const devPack = Array.isArray(devPackOrItems)
-            ? { ...emptyPack, texts: devPackOrItems }
-            : { ...emptyPack, ...devPackOrItems };
-        const prodPack = Array.isArray(prodPackOrItems)
-            ? { ...emptyPack, texts: prodPackOrItems }
-            : { ...emptyPack, ...prodPackOrItems };
-        const devItems = devPack.texts;
-        const prodItems = prodPack.texts;
-        const diffs = [];
-        const normalizeKey = (item) => {
-            if (item.testId)
-                return `testid:${item.testId}`;
-            // Group by tag + rough role so "Sign In to Development" maps near "Sign In to Production"
-            const text = item.text.toLowerCase();
-            if (item.tag === 'button' || item.tag === 'a') {
-                if (/sign in|log in|login/.test(text))
-                    return 'action:login-submit';
-                if (/continue|dashboard/.test(text))
-                    return 'action:continue';
-                if (/report/.test(text))
-                    return 'action:reports';
-                if (/add user|add test|simulate/.test(text))
-                    return 'action:add-user';
-                if (/logout/.test(text))
-                    return 'action:logout';
-            }
-            if (item.tag === 'input') {
-                if (/email|@/.test(text) || item.key.includes('email'))
-                    return 'field:email';
-                if (/password|•/.test(text) || item.key.includes('password'))
-                    return 'field:password';
-            }
-            if (/development environment|production environment/.test(text))
-                return 'banner:environment';
-            if (/login to/.test(text))
-                return 'heading:login';
-            if (/welcome/.test(text))
-                return 'heading:welcome';
-            if (/active users/.test(text))
-                return 'label:active-users';
-            if (/revenue/.test(text))
-                return 'label:revenue';
-            if (/^[\d,]+$/.test(text) && text.length >= 3)
-                return `metric:number:${item.tag}`;
-            if (/^\$[\d.]+m$/i.test(text))
-                return 'metric:revenue-value';
-            return `${item.tag}:${item.key}`.toLowerCase().slice(0, 80);
-        };
-        const devMap = new Map();
-        for (const item of devItems) {
-            const k = normalizeKey(item);
-            if (!devMap.has(k))
-                devMap.set(k, []);
-            devMap.get(k).push(item);
-        }
-        const prodMap = new Map();
-        for (const item of prodItems) {
-            const k = normalizeKey(item);
-            if (!prodMap.has(k))
-                prodMap.set(k, []);
-            prodMap.get(k).push(item);
-        }
-        const allKeys = new Set([...devMap.keys(), ...prodMap.keys()]);
-        for (const key of allKeys) {
-            const dList = devMap.get(key) || [];
-            const pList = prodMap.get(key) || [];
-            const dText = dList.map((x) => x.text).join(' | ');
-            const pText = pList.map((x) => x.text).join(' | ');
-            if (!dText && !pText)
-                continue;
-            if (dText === pText)
-                continue;
-            // Ignore pure structural empties
-            if (!dText || !pText) {
-                // Only report missing-on-one-side for important keys
-                if (!key.startsWith('testid:') && !key.startsWith('action:') && !key.startsWith('heading:') && !key.startsWith('banner:')) {
-                    continue;
+    /** Visible text of a page with its child frames. */
+    async readLivePage(session, page, fullPage) {
+        const cap = session.capture;
+        const arg = { scopeSelector: cap.scopeSelector, sensitiveSource: extract_1.SENSITIVE_FIELD_RE.source, maxWords: MAX_LIVE_WORDS };
+        const main = await page.evaluate(live_text_1.readVisibleText, arg);
+        if (!cap.scopeSelector) {
+            let n = 0;
+            for (const frame of page.mainFrame().childFrames().slice(0, 8)) {
+                n++;
+                try {
+                    const el = await frame.frameElement();
+                    const b = await el.boundingBox();
+                    if (!b || b.width < 20 || b.height < 20)
+                        continue;
+                    const inner = await Promise.race([
+                        frame.evaluate(live_text_1.readVisibleText, { ...arg, scopeSelector: '' }),
+                        new Promise((r) => setTimeout(() => r(null), 1500)),
+                    ]);
+                    if (inner)
+                        (0, live_text_1.mergeFrame)(main, inner, { x: b.x + main.view.x, y: b.y + main.view.y, width: b.width, height: b.height }, n);
+                }
+                catch {
+                    /* frame went away or is not readable */
                 }
             }
-            const component = dList[0]?.testId ||
-                pList[0]?.testId ||
-                dList[0]?.label ||
-                pList[0]?.label ||
-                key;
-            let severity = 'medium';
-            if (key.startsWith('banner:') || key.startsWith('heading:') || key.startsWith('action:login')) {
-                severity = 'high';
-            }
-            if (key.startsWith('metric:') || key.includes('users')) {
-                severity = 'medium';
-            }
-            diffs.push({
-                component: String(component).slice(0, 80),
-                type: 'Text',
-                devValue: dText || '(missing on DEV)',
-                prodValue: pText || '(missing on PROD)',
-                severity,
-                description: `Exact text differs for "${component}". DEV shows exactly: "${dText || '(none)'}". PROD shows exactly: "${pText || '(none)'}".`,
-            });
         }
-        // Also catch text present only in one environment (unique strings)
-        const devOnly = new Set(devItems.map((i) => i.text));
-        const prodOnly = new Set(prodItems.map((i) => i.text));
-        const uniqueDev = [...devOnly].filter((t) => t.length > 8 && !prodOnly.has(t));
-        const uniqueProd = [...prodOnly].filter((t) => t.length > 8 && !devOnly.has(t));
-        // Pair unique strings that look related (share first word / sign-in pattern)
-        const usedProd = new Set();
-        for (const d of uniqueDev.slice(0, 30)) {
-            // Skip if already covered by key-based diff
-            if (diffs.some((x) => x.devValue.includes(d)))
-                continue;
-            const related = uniqueProd.find((p) => {
-                if (usedProd.has(p))
-                    return false;
-                const dw = d.toLowerCase().split(/\s+/).slice(0, 2).join(' ');
-                const pw = p.toLowerCase().split(/\s+/).slice(0, 2).join(' ');
-                return dw === pw || (d.length > 12 && p.length > 12 && (d.includes(p.slice(0, 8)) || p.includes(d.slice(0, 8))));
-            });
-            if (related) {
-                usedProd.add(related);
-                diffs.push({
-                    component: d.slice(0, 40),
-                    type: 'Text',
-                    devValue: d,
-                    prodValue: related,
-                    severity: 'high',
-                    description: `Exact on-screen copy differs between environments. DEV text: "${d}". PROD text: "${related}".`,
-                });
-            }
-        }
-        // Fonts
-        const fontMap = (list) => {
-            const m = new Map();
-            for (const f of list || [])
-                if (!m.has(f.key))
-                    m.set(f.key, f);
-            return m;
+        if (fullPage)
+            main.view = { x: 0, y: 0, width: main.width, height: main.height };
+        return main;
+    }
+    /** Both pages once their text stops changing (max ~3 s), so a half-loaded page is not reported as different. */
+    async readStablePages(session, fullPage) {
+        const read = async () => {
+            const [dev, prod] = await Promise.all([this.readLivePage(session, session.devPage, fullPage), this.readLivePage(session, session.prodPage, fullPage)]);
+            const sig = (p) => p.words.map((w) => w.text).join(' ') + '|' + p.images.filter((i) => i.loaded).length;
+            return { dev, prod, sig: sig(dev) + '||' + sig(prod) };
         };
-        const dFonts = fontMap(devPack.fonts);
-        const pFonts = fontMap(prodPack.fonts);
-        for (const key of new Set([...dFonts.keys(), ...pFonts.keys()])) {
-            const d = dFonts.get(key);
-            const p = pFonts.get(key);
-            if (!d || !p)
-                continue;
-            const parts = [];
-            if (d.fontFamily !== p.fontFamily)
-                parts.push(`family DEV=${d.fontFamily || '(none)'} PROD=${p.fontFamily || '(none)'}`);
-            if (d.fontSize !== p.fontSize)
-                parts.push(`size DEV=${d.fontSize || '(none)'} PROD=${p.fontSize || '(none)'}`);
-            if (d.fontWeight !== p.fontWeight)
-                parts.push(`weight DEV=${d.fontWeight || '(none)'} PROD=${p.fontWeight || '(none)'}`);
-            if (d.color !== p.color)
-                parts.push(`color DEV=${d.color || '(none)'} PROD=${p.color || '(none)'}`);
-            if (!parts.length)
-                continue;
-            diffs.push({
-                component: (d.text || key).slice(0, 80),
-                type: 'CSS',
-                devValue: `${d.fontFamily} ${d.fontSize}/${d.fontWeight} ${d.color}`.trim(),
-                prodValue: `${p.fontFamily} ${p.fontSize}/${p.fontWeight} ${p.color}`.trim(),
-                severity: 'medium',
-                description: `Font differs on "${(d.text || key).slice(0, 40)}": ${parts.join('; ')}`,
+        const start = Date.now();
+        const left = () => Date.now() - start < 5000;
+        // data still on its way (requests younger than 4 s; long polls never finish)
+        const loading = () => [...session.inflight.values()].some((t) => Date.now() - t < 4000);
+        for (; loading() && Date.now() - start < 3000;)
+            await new Promise((r) => setTimeout(r, 100));
+        let last = await read();
+        let confirmed = false;
+        while (left()) {
+            await new Promise((r) => setTimeout(r, 250));
+            let next = await read();
+            if (next.sig === last.sig) {
+                // differences are looked at twice: a value that arrives a moment later is not one
+                if (confirmed || !(0, live_compare_1.compareLiveText)(next.dev, next.prod, session.textOptions).drafts.length)
+                    return next;
+                confirmed = true;
+                await new Promise((r) => setTimeout(r, 900));
+                next = await read();
+                if (next.sig === last.sig)
+                    return next;
+            }
+            last = next;
+        }
+        return last;
+    }
+    /** Images & Diagrams by pixels: the Two Screen region check, with the page's own text so text is never an "image". */
+    async compareLiveRegions(session, devPng, prodPng, texts, known) {
+        const lines = (p) => ({ lines: (0, live_text_1.toOcrLines)((0, live_compare_1.viewportWords)(p)), width: p.view.width, height: p.view.height, durationMs: 0 });
+        try {
+            const regions = await compareRegionsOffThread(devPng, prodPng, { dev: lines(texts.dev), prod: lines(texts.prod) });
+            const near = (a, b) => !!a && !!b && a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+            return regions
+                .filter((r) => !known.some((k) => near(k.devBox, r.devBox) || near(k.prodBox, r.prodBox)))
+                .map((r) => {
+                // the place (coarse) tells two equal findings apart and recognizes the same one at the next step
+                const at = r.devBox || r.prodBox;
+                return at ? { ...r, component: `${r.component} at (${Math.round(at.x / 20) * 20}, ${Math.round(at.y / 20) * 20})`, property: 'region' } : r;
             });
         }
-        // Field values
-        const valMap = (list) => {
-            const m = new Map();
-            for (const v of list || []) {
-                const k = `${v.inputType}|${v.key}`.toLowerCase();
-                if (!m.has(k))
-                    m.set(k, v);
-            }
-            return m;
-        };
-        const dVals = valMap(devPack.values);
-        const pVals = valMap(prodPack.values);
-        for (const key of new Set([...dVals.keys(), ...pVals.keys()])) {
-            const d = dVals.get(key);
-            const p = pVals.get(key);
-            const dValue = d?.value ?? '(missing on DEV)';
-            const pValue = p?.value ?? '(missing on PROD)';
-            if (dValue === pValue)
-                continue;
-            if ((!d?.value && !p?.value) || (dValue === '[redacted]' && pValue === '[redacted]'))
-                continue;
-            const name = d?.name || p?.name || key;
-            diffs.push({
-                component: String(name).slice(0, 80),
-                type: 'Data',
-                devValue: dValue,
-                prodValue: pValue,
-                severity: 'medium',
-                description: `Field value differs for "${name}" (${d?.inputType || p?.inputType || 'input'}). DEV="${dValue}". PROD="${pValue}".`,
-            });
+        catch (e) {
+            this.log(session.id, `Image comparison failed: ${String(e?.message || e).split('\n')[0]}`, 'Captured', 'Error');
+            return [];
         }
-        // Images
-        const imgMap = (list) => {
-            const m = new Map();
-            for (const im of list || []) {
-                const k = im.key || im.src;
-                if (!m.has(k))
-                    m.set(k, im);
-            }
-            return m;
-        };
-        const dImgs = imgMap(devPack.images);
-        const pImgs = imgMap(prodPack.images);
-        for (const key of new Set([...dImgs.keys(), ...pImgs.keys()])) {
-            const d = dImgs.get(key);
-            const p = pImgs.get(key);
-            if (d && !p) {
-                diffs.push({
-                    component: (d.alt || d.src || key).slice(0, 80),
-                    type: 'Visual',
-                    devValue: `img ${d.src} (${d.w}x${d.h}) alt="${d.alt}"`,
-                    prodValue: '(missing on PROD)',
-                    severity: 'medium',
-                    description: `Image present on DEV only: ${d.src || key}`,
-                });
-                continue;
-            }
-            if (p && !d) {
-                diffs.push({
-                    component: (p.alt || p.src || key).slice(0, 80),
-                    type: 'Visual',
-                    devValue: '(missing on DEV)',
-                    prodValue: `img ${p.src} (${p.w}x${p.h}) alt="${p.alt}"`,
-                    severity: 'medium',
-                    description: `Image present on PROD only: ${p.src || key}`,
-                });
-                continue;
-            }
-            if (!d || !p)
-                continue;
-            if (d.src === p.src && d.alt === p.alt)
-                continue;
-            diffs.push({
-                component: (d.alt || d.src || key).slice(0, 80),
-                type: 'Visual',
-                devValue: `${d.src} alt="${d.alt}" ${d.w}x${d.h}`,
-                prodValue: `${p.src} alt="${p.alt}" ${p.w}x${p.h}`,
-                severity: 'medium',
-                description: `Image differs for "${(d.alt || key).slice(0, 40)}": DEV src/alt vs PROD src/alt.`,
-            });
-        }
-        // De-dupe by type+dev+prod pair
-        const seen = new Set();
-        return diffs.filter((d) => {
-            const k = `${d.type}|${d.devValue}||${d.prodValue}`;
-            if (seen.has(k))
-                return false;
-            seen.add(k);
-            return true;
-        }).slice(0, 80);
+    }
+    publishStep(session, step) {
+        session.lastStep = step;
+        this.io?.emit('step-result', { sessionId: session.id, step });
     }
     /** Wait until a page has a parsed document and its UI has had a moment to settle. */
     async waitForSettled(page, settleMs) {
@@ -2638,14 +2350,48 @@ class QAComparisonEngine {
         const stepLabel = steps.length > 3 ? `${steps[0]}…${steps[steps.length - 1]} (${steps.length} steps)` : steps.join(', ');
         try {
             await Promise.all([this.waitForSettled(session.devPage, session.capture.settleMs), this.waitForSettled(session.prodPage, session.capture.settleMs)]);
-            // Out-of-sync detection: PROD should be on the page equivalent to DEV's
-            const expectedProd = mapDevUrlToProd(session.devPage.url(), session.devUrl, session.prodUrl);
-            const normalizeUrl = (u) => (u || '').replace(/\/+$/, '').replace(/#.*$/, '');
-            if (expectedProd && normalizeUrl(expectedProd) !== normalizeUrl(session.prodPage.url())) {
+            // PROD should be on the page equivalent to DEV's; give a navigation in flight a moment before calling it out of sync
+            const normalizeUrl = (u) => (u || '').replace(/#.*$/, '').replace(/\/+(?=\?|$)/, '');
+            const expected = () => mapDevUrlToProd(session.devPage.url(), session.devUrl, session.prodUrl);
+            const apart = () => {
+                const e = expected();
+                return !!e && normalizeUrl(e) !== normalizeUrl(session.prodPage.url());
+            };
+            for (const t0 = Date.now(); apart() && Date.now() - t0 < 3000;)
+                await new Promise((r) => setTimeout(r, 150));
+            const expectedProd = expected();
+            if (expectedProd && apart()) {
                 if (!session.outOfSync) {
                     this.log(sessionId, `OUT OF SYNC after ${stepLabel}: DEV at ${urlForLog(session.devPage.url())}, PROD at ${urlForLog(session.prodPage.url())} — use Resynchronize`, 'Executed', 'Error');
                 }
                 this.setSyncState(sessionId, true, `PROD at ${urlForLog(session.prodPage.url())}, expected ${urlForLog(expectedProd)}`);
+                // two different pages have nothing to do with each other: comparing them would only report false differences
+                if (pathOfUrl(expectedProd) !== pathOfUrl(session.prodPage.url())) {
+                    const { finding } = this.recordFinding(sessionId, {
+                        component: 'Page address',
+                        type: 'Navigation',
+                        devValue: urlForLog(session.devPage.url()),
+                        prodValue: urlForLog(session.prodPage.url()),
+                        severity: 'high',
+                        classification: 'NOT_COMPARABLE',
+                        stepIds: steps,
+                        description: `DEV and PROD are on different pages after ${stepLabel} (PROD was expected at ${urlForLog(expectedProd)}), so this step was not compared. Use Resync.`,
+                    });
+                    this.publishStep(session, {
+                        steps,
+                        stamp: Date.now(),
+                        page: pathOfUrl(session.devPage.url()),
+                        comparable: false,
+                        scope: session.scope,
+                        findings: finding ? [{ id: finding.id, devBox: null, prodBox: null }] : [],
+                        matched: 0,
+                        added: 0,
+                        suppressed: 0,
+                        notes: ['DEV and PROD are on different pages, so nothing was compared. Use Resync.'],
+                    });
+                    this.log(sessionId, `Not compared after ${stepLabel}: DEV and PROD are on different pages`, 'Captured', 'Error');
+                    return;
+                }
             }
             else if (expectedProd) {
                 if (session.outOfSync)
@@ -2673,7 +2419,10 @@ class QAComparisonEngine {
                     return;
                 }
             }
-            // Viewport PNG (not fullPage): full-page shots are huge and freeze the live SPA while capturing.
+            const scope = session.scope;
+            const has = (s) => scope.includes(s);
+            const fullPage = !cap.scopeSelector && !!cap.fullPage && fullCompareEnabled();
+            // Viewport PNG unless the profile asks for more: full-page shots are huge and freeze the live SPA while capturing.
             const shoot = (page) => {
                 const shotOpts = {
                     type: 'png',
@@ -2681,17 +2430,45 @@ class QAComparisonEngine {
                     timeout: 5000,
                     animations: 'disabled',
                 };
-                return cap.scopeSelector
-                    ? page.locator(cap.scopeSelector).first().screenshot(shotOpts)
-                    : page.screenshot({ ...shotOpts, fullPage: !!cap.fullPage && fullCompareEnabled() });
+                return cap.scopeSelector ? page.locator(cap.scopeSelector).first().screenshot(shotOpts) : page.screenshot({ ...shotOpts, fullPage });
             };
+            const needElements = standardCompareEnabled() && (has('css_styling') || has('alignment_layout') || has('form_states') || has('accessibility') || session.dataRules.length > 0);
+            const budgetMs = comparisonBudgetMs();
             const stamp = Date.now();
-            const [devScreenshot, prodScreenshot, devContent, prodContent] = await Promise.all([
-                shoot(session.devPage),
-                shoot(session.prodPage),
-                this.extractPageContent(session.devPage),
-                this.extractPageContent(session.prodPage),
-            ]);
+            let budgetExceeded = false;
+            let structuralFailure = '';
+            const texts = await this.readStablePages(session, fullPage);
+            const extractArg = {
+                scopeSelector: cap.scopeSelector,
+                maxElements: fullCompareEnabled() ? 600 : 300,
+                maxRows: 30,
+                sensitiveSource: extract_1.SENSITIVE_FIELD_RE.source,
+                styleProps: [...extract_1.STYLE_PROPS],
+                attrAllowlist: [...extract_1.ATTR_ALLOWLIST],
+            };
+            const readElements = async () => {
+                if (!needElements)
+                    return null;
+                let timer;
+                try {
+                    return (await Promise.race([
+                        Promise.all([session.devPage.evaluate(extract_1.extractPageSnapshot, extractArg), session.prodPage.evaluate(extract_1.extractPageSnapshot, extractArg)]),
+                        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('budget')), budgetMs); }),
+                    ]));
+                }
+                catch (e) {
+                    if (e?.message === 'budget')
+                        budgetExceeded = true;
+                    else
+                        structuralFailure = String(e?.message || e).split(String.fromCharCode(10))[0];
+                    return null;
+                }
+                finally {
+                    if (timer)
+                        clearTimeout(timer);
+                }
+            };
+            const [devScreenshot, prodScreenshot, snaps] = await Promise.all([shoot(session.devPage), shoot(session.prodPage), readElements()]);
             const devPath = path.join(session.evidenceDir, `dev-${stamp}.png`);
             const prodPath = path.join(session.evidenceDir, `prod-${stamp}.png`);
             await Promise.all([fs.promises.writeFile(devPath, devScreenshot), fs.promises.writeFile(prodPath, prodScreenshot)]);
@@ -2703,137 +2480,70 @@ class QAComparisonEngine {
                 diffPercent: ratio,
                 stepIds: steps,
             };
-            // 1) Text differences, after the profile's ignore rules
-            const rawDiffs = this.diffPageContent(devContent, prodContent);
-            const suppressed = [];
-            const textDiffs = rawDiffs.filter((d) => {
-                if (!session.ignore.active)
-                    return true;
-                const excludedBy = session.ignore.exclude(d);
-                if (excludedBy) {
-                    suppressed.push(`${d.component} (${excludedBy})`);
-                    return false;
-                }
-                if (session.ignore.normalize(d.devValue) === session.ignore.normalize(d.prodValue)) {
-                    suppressed.push(`${d.component} (normalized)`);
-                    return false;
-                }
-                return true;
-            });
-            let added = 0;
-            let repeated = 0;
-            const tally = (isNew) => (isNew ? added++ : repeated++);
-            const counts = { Text: 0, DOM: 0, CSS: 0, Layout: 0, Accessibility: 0, Data: 0, Network: 0, Console: 0 };
-            for (const td of textDiffs) {
-                const isNew = this.recordMismatch(sessionId, { ...td, ...evidence });
-                tally(isNew);
-                if (isNew)
-                    counts.Text++;
-            }
-            // 1b) Structural: standard (default) = DOM presence + CSS fonts; full adds a11y/data depth
-            const budgetStart = Date.now();
-            const budgetMs = comparisonBudgetMs();
-            let budgetExceeded = false;
-            let structuralFailure = '';
-            let timer;
-            const deferLogs = session.pendingActions > 0;
-            if (!standardCompareEnabled()) {
-                if (!deferLogs) {
-                    for (const d of [
-                        ...(0, runtime_diff_1.diffNetwork)(session.netLog.dev.splice(0), session.netLog.prod.splice(0)),
-                        ...(0, runtime_diff_1.diffRuntime)(session.runtimeLog.dev.splice(0), session.runtimeLog.prod.splice(0)),
-                    ]) {
-                        if (session.ignore.active) {
-                            const excludedBy = session.ignore.exclude(d);
-                            if (excludedBy)
-                                continue;
-                            if (session.ignore.normalize(d.devValue) === session.ignore.normalize(d.prodValue))
-                                continue;
-                        }
-                        const isNew = this.recordMismatch(sessionId, { ...d, ...evidence });
-                        tally(isNew);
-                        if (isNew)
-                            counts[d.type] = (counts[d.type] || 0) + 1;
-                    }
+            // 1) The selected checks, the same ones Two Screen Comparison makes
+            const drafts = [];
+            let matched = 0;
+            let textItems = { dev: 0, prod: 0 };
+            if (has('data_text')) {
+                const t = (0, live_compare_1.compareLiveText)(texts.dev, texts.prod, session.textOptions);
+                drafts.push(...t.drafts);
+                matched = t.matched;
+                textItems = { dev: t.devItems, prod: t.prodItems };
+                if (snaps && session.dataRules.length) {
+                    const { pairs } = (0, dom_diff_1.pairElements)(snaps[0].elements, snaps[1].elements);
+                    drafts.push(...(0, data_rules_1.diffData)(pairs, snaps[0].tables, snaps[1].tables, session.dataRules).map((d) => ({ ...d, scope: 'data_text' })));
                 }
             }
-            else {
+            if (snaps) {
                 try {
-                    const extractArg = {
-                        scopeSelector: cap.scopeSelector,
-                        maxElements: fullCompareEnabled() ? 150 : 90,
-                        maxRows: fullCompareEnabled() ? 30 : 15,
-                        sensitiveSource: extract_1.SENSITIVE_FIELD_RE.source,
-                        styleProps: fullCompareEnabled() ? [...extract_1.STYLE_PROPS] : [...LIVE_FONT_STYLE_PROPS],
-                        attrAllowlist: [...extract_1.ATTR_ALLOWLIST],
-                    };
-                    const timeout = (p) => Promise.race([p, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('budget')), budgetMs); })]);
-                    const [devSnap, prodSnap] = await timeout(Promise.all([session.devPage.evaluate(extract_1.extractPageSnapshot, extractArg), session.prodPage.evaluate(extract_1.extractPageSnapshot, extractArg)]));
-                    const { pairs } = (0, dom_diff_1.pairElements)(devSnap.elements, prodSnap.elements);
-                    const drafts = [
-                        ...(0, dom_diff_1.diffDom)(devSnap.elements, prodSnap.elements),
-                        ...(0, css_diff_1.diffCss)(pairs, { layoutTolerancePx: cap.layoutTolerancePx }),
-                        ...(fullCompareEnabled() ? (0, a11y_diff_1.diffA11y)(pairs) : []),
-                        ...(fullCompareEnabled() ? (0, data_rules_1.diffData)(pairs, devSnap.tables, prodSnap.tables, session.dataRules) : []),
-                        ...(deferLogs ? [] : (0, runtime_diff_1.diffNetwork)(session.netLog.dev.splice(0), session.netLog.prod.splice(0))),
-                        ...(deferLogs ? [] : (0, runtime_diff_1.diffRuntime)(session.runtimeLog.dev.splice(0), session.runtimeLog.prod.splice(0))),
-                    ];
-                    if (Date.now() - budgetStart > budgetMs)
-                        budgetExceeded = true;
-                    else {
-                        for (const d of drafts) {
-                            if (session.ignore.active) {
-                                const excludedBy = session.ignore.exclude(d);
-                                if (excludedBy) {
-                                    suppressed.push(`${d.component} (${excludedBy})`);
-                                    continue;
-                                }
-                                if (session.ignore.normalize(d.devValue) === session.ignore.normalize(d.prodValue)) {
-                                    suppressed.push(`${d.component} (normalized)`);
-                                    continue;
-                                }
-                            }
-                            const isNew = this.recordMismatch(sessionId, { ...d, ...evidence });
-                            tally(isNew);
-                            if (isNew)
-                                counts[d.type] = (counts[d.type] || 0) + 1;
-                        }
-                    }
+                    drafts.push(...(0, live_compare_1.compareLiveElements)(snaps[0].elements, snaps[1].elements, scope, { layoutTolerancePx: cap.layoutTolerancePx }, texts));
                 }
                 catch (e) {
-                    if (e?.message === 'budget')
-                        budgetExceeded = true;
-                    else
-                        structuralFailure = String(e?.message || e).split(String.fromCharCode(10))[0];
-                }
-                finally {
-                    if (timer)
-                        clearTimeout(timer);
-                }
-                if (budgetExceeded || structuralFailure) {
-                    session.netLog.dev.splice(0);
-                    session.netLog.prod.splice(0);
-                    session.runtimeLog.dev.splice(0);
-                    session.runtimeLog.prod.splice(0);
-                    if (budgetExceeded) {
-                        this.log(sessionId, `Comparison budget exceeded after ${stepLabel} (${budgetMs} ms): keeping text and visual findings only`, 'Captured', 'Error');
-                    }
-                    else {
-                        this.log(sessionId, `Structural comparison failed after ${stepLabel}: ${structuralFailure}; keeping text and visual findings only`, 'Captured', 'Error');
-                    }
+                    structuralFailure = String(e?.message || e).split(String.fromCharCode(10))[0];
                 }
             }
-            // 2) Image / screenshot compare — always report when pixel diff exceeds threshold
-            if (ratio > cap.visualDiffRatio) {
-                tally(this.recordMismatch(sessionId, {
-                    component: 'Viewport image',
-                    type: 'Visual',
-                    devValue: 'DEV screenshot attached',
-                    prodValue: `PROD screenshot — ${(ratio * 100).toFixed(1)}% pixels differ`,
-                    severity: ratio > 0.12 ? 'high' : ratio > 0.05 ? 'medium' : 'low',
-                    description: `Screenshot image differs by ${(ratio * 100).toFixed(1)}% of pixels. Open side-by-side evidence to compare layout, colors, charts, and graphics.`,
-                    ...evidence,
-                }));
+            if (has('images_diagrams')) {
+                const known = (0, live_compare_1.compareLiveImages)(texts.dev, texts.prod);
+                drafts.push(...known);
+                drafts.push(...(await this.compareLiveRegions(session, devScreenshot, prodScreenshot, texts, known)));
+            }
+            if (session.pendingActions === 0) {
+                const net = [session.netLog.dev.splice(0), session.netLog.prod.splice(0)];
+                const run = [session.runtimeLog.dev.splice(0), session.runtimeLog.prod.splice(0)];
+                if (has('network_console'))
+                    drafts.push(...[...(0, runtime_diff_1.diffNetwork)(net[0], net[1]), ...(0, runtime_diff_1.diffRuntime)(run[0], run[1])].map((d) => ({ ...d, scope: 'network_console' })));
+            }
+            if (budgetExceeded || structuralFailure) {
+                this.log(sessionId, (budgetExceeded ? `Comparison budget exceeded after ${stepLabel} (${budgetMs} ms)` : `Structural comparison failed after ${stepLabel}: ${structuralFailure}`) +
+                    ': styling, layout, form and accessibility checks were skipped for this step', 'Captured', 'Error');
+            }
+            // 2) The profile's ignore rules, then record
+            const suppressed = [];
+            const counts = { Text: 0, DOM: 0, CSS: 0, Layout: 0, Accessibility: 0, Data: 0, Network: 0, Console: 0 };
+            let added = 0;
+            let repeated = 0;
+            const current = [];
+            for (const d of drafts) {
+                if (session.ignore.active) {
+                    const excludedBy = session.ignore.exclude(d);
+                    if (excludedBy) {
+                        suppressed.push(`${d.component} (${excludedBy})`);
+                        continue;
+                    }
+                    if (session.ignore.normalize(d.devValue) === session.ignore.normalize(d.prodValue)) {
+                        suppressed.push(`${d.component} (normalized)`);
+                        continue;
+                    }
+                }
+                const { isNew, finding } = this.recordFinding(sessionId, { ...d, ...evidence });
+                if (isNew) {
+                    added++;
+                    counts[d.type] = (counts[d.type] || 0) + 1;
+                }
+                else
+                    repeated++;
+                if (finding && current.length < 300 && !current.some((c) => c.id === finding.id))
+                    current.push({ id: finding.id, scope: d.scope, devBox: d.devBox ?? null, prodBox: d.prodBox ?? null });
             }
             try {
                 await this.runDataChecks(sessionId, new URL(session.devPage.url()).pathname || '/');
@@ -2841,8 +2551,31 @@ class QAComparisonEngine {
             catch {
                 /* never fails the comparison */
             }
-            this.log(sessionId, `Compared after ${stepLabel}: ${added} new (Text ${counts.Text}, DOM ${counts.DOM}, CSS ${counts.CSS}, Layout ${counts.Layout}, A11y ${counts.Accessibility}, Data ${counts.Data}, Network ${counts.Network}, Console ${counts.Console}), ${repeated} already reported, ${(ratio * 100).toFixed(1)}% pixels differ` +
-                (suppressed.length ? `; ${suppressed.length} suppressed by ignore rules: ${suppressed.slice(0, 5).join(', ')}${suppressed.length > 5 ? '…' : ''}` : ''), 'Captured', added > 0 ? 'Differences' : 'Captured');
+            const notes = [];
+            if (has('data_text') && !textItems.dev && !textItems.prod)
+                notes.push('No visible text was found on either page, so there was nothing to compare.');
+            if (texts.dev.truncated || texts.prod.truncated)
+                notes.push(`The page is very long: only the first ${MAX_LIVE_WORDS} words were compared.`);
+            if (has('data_text') && (texts.dev.opaque || texts.prod.opaque))
+                notes.push('Text drawn inside canvas, video or embedded objects is not part of the text comparison. Select Images & Diagrams to compare how it looks.');
+            if (budgetExceeded || structuralFailure)
+                notes.push('Styling, layout, form and accessibility checks did not finish for this step.');
+            this.publishStep(session, {
+                steps,
+                stamp,
+                page: pathOfUrl(session.devPage.url()),
+                comparable: true,
+                scope,
+                findings: current,
+                matched,
+                added,
+                suppressed: suppressed.length,
+                devShot: path.basename(devPath),
+                prodShot: path.basename(prodPath),
+                notes,
+            });
+            this.log(sessionId, `Compared after ${stepLabel}: ${current.length} difference(s) on this page, ${added} new (Text ${counts.Text}, DOM ${counts.DOM}, CSS ${counts.CSS}, Layout ${counts.Layout}, A11y ${counts.Accessibility}, Data ${counts.Data}, Network ${counts.Network}, Console ${counts.Console}), ${repeated} already reported, ${matched} text items match` +
+                (suppressed.length ? `; ${suppressed.length} suppressed by ignore rules: ${suppressed.slice(0, 5).join(', ')}${suppressed.length > 5 ? '…' : ''}` : ''), 'Captured', current.length > 0 ? 'Differences' : 'Captured');
         }
         catch (e) {
             console.warn('Screenshot/text comparison failed', e);
@@ -3010,9 +2743,12 @@ class QAComparisonEngine {
      * Returns true if the finding is new.
      */
     recordMismatch(sessionId, mismatch) {
+        return this.recordFinding(sessionId, mismatch).isNew;
+    }
+    recordFinding(sessionId, mismatch) {
         const session = this.sessions.get(sessionId);
         if (!session)
-            return false;
+            return { isNew: false, finding: null };
         let page = '/';
         try {
             page = new URL(session.devPage.url()).pathname || '/';
@@ -3030,7 +2766,7 @@ class QAComparisonEngine {
                 existing.stepIds = Array.from(new Set([...(existing.stepIds || []), ...mismatch.stepIds])).slice(-100);
             }
             this.io?.emit('mismatch-update', { sessionId, mismatch: stripShotPaths(existing) });
-            return false;
+            return { isNew: false, finding: existing };
         }
         const fullMismatch = {
             id: 'mismatch_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
@@ -3046,7 +2782,7 @@ class QAComparisonEngine {
         session.findingIndex.set(fp, fullMismatch);
         session.mismatches.unshift(fullMismatch);
         this.io?.emit('mismatch', { sessionId, mismatch: stripShotPaths(fullMismatch) });
-        return true;
+        return { isNew: true, finding: fullMismatch };
     }
     loadExpectations(profileId) {
         if (!profileId)
@@ -3137,6 +2873,8 @@ class QAComparisonEngine {
                         const el = document.querySelector(s);
                         if (!el)
                             return false;
+                        // this scroll is not a user action: the recorder must not mirror it
+                        window.__qaVisionOwnScroll = Date.now() + 1500;
                         el.scrollIntoView({ block: 'center', inline: 'center' });
                         document.querySelectorAll('[data-qa-vision-highlight]').forEach((n) => n.remove());
                         const r = el.getBoundingClientRect();
@@ -3406,6 +3144,9 @@ class QAComparisonEngine {
         sides = sides.filter((side) => {
             const cast = session.casts?.[side];
             if (!cast || cast.stopped)
+                return true;
+            // a page that does not repaint (a login screen) makes Chrome push nothing: use screenshots until the first frame
+            if (!cast.last && !cast.pending)
                 return true;
             if (!urgent && cast.last && !cast.pending && !cast.flushTimer && Date.now() - cast.lastEmitAt >= 1000) {
                 cast.pending = cast.last;

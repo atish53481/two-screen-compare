@@ -64,6 +64,8 @@ export interface RawImage {
 export interface CompareShotOptions {
   /** What to compare. Default: Data & Text only. An empty list is rejected. */
   scope?: ShotScope[];
+  /** Text already known (live pages): used instead of OCR. */
+  read?: { dev: OcrResult; prod: OcrResult };
   /** Text/data matching rules for Data & Text. */
   text?: Partial<ShotTextOptions>;
   /** Alignment & Layout thresholds. */
@@ -882,7 +884,8 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   let read: { od: OcrResult; op: OcrResult } | null = null;
   let T: ShotTransform | null = null;
   // skip the (slow) read when the answer will be "choose an alignment" anyway
-  if (ocrUsable && (sameSize || alignment !== 'none' || !pixelScopes)) {
+  if (opts.read) read = { od: opts.read.dev, op: opts.read.prod };
+  else if (ocrUsable && (sameSize || alignment !== 'none' || !pixelScopes)) {
     try {
       const od = await ocrImage(dev0);
       const op = await ocrImage(prod0);

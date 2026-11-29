@@ -5,10 +5,19 @@
  */
 import { parentPort } from 'worker_threads';
 import { diffPixels } from './pixel-diff';
+import { compareRegions, type RegionRead } from './live-regions';
 
 const toBuffer = (u: Uint8Array) => Buffer.from(u.buffer, u.byteOffset, u.byteLength);
 
-parentPort?.on('message', (msg: { id: number; a: Uint8Array; b: Uint8Array; threshold: number }) => {
+parentPort?.on('message', (msg: { id: number; kind?: 'regions'; a: Uint8Array; b: Uint8Array; threshold: number; read?: RegionRead }) => {
+  // {id, kind: 'regions', a, b, read}: the live Images & Diagrams check
+  if (msg.kind === 'regions') {
+    compareRegions(toBuffer(msg.a), toBuffer(msg.b), msg.read!).then(
+      (result) => parentPort!.postMessage({ id: msg.id, result }),
+      (e) => parentPort!.postMessage({ id: msg.id, error: String((e as Error)?.message || e) })
+    );
+    return;
+  }
   try {
     const result = diffPixels(toBuffer(msg.a), toBuffer(msg.b), msg.threshold);
     const transfer = result.overlayPng ? [result.overlayPng.buffer as ArrayBuffer] : [];

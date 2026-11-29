@@ -9,6 +9,8 @@ import LiveView, { createFrameStore, type LiveInput, type LiveNavOp, type LiveNa
 import Timeline from './components/Timeline';
 import FindingsPanel from './components/FindingsPanel';
 import EvidenceViewer from './components/EvidenceViewer';
+import LiveStepCompare, { LIVE_OPTIONS } from './components/LiveStepCompare';
+import type { LiveScope, LiveStep } from '../lib/engine/types';
 import HistoryTab from './components/HistoryTab';
 import ProfileSettings from './components/ProfileSettings';
 import ScreenshotComparison from './components/ScreenshotComparison';
@@ -61,6 +63,9 @@ const QA_VISION = () => {
   // Live frames bypass React state: re-rendering the whole dashboard per frame made both panes lag
   const [frames] = useState(createFrameStore);
   const [outOfSync, setOutOfSync] = useState(false);
+  // What Live Comparison checks (the Two Screen options) and the result of the latest comparison
+  const [liveScope, setLiveScope] = useState<LiveScope[]>(['data_text']);
+  const [liveStep, setLiveStep] = useState<LiveStep | null>(null);
   const [selectedStep, setSelectedStep] = useState<string | null>(null);
   // Evidence/report source: kept after Stop so findings stay inspectable; viewRun = stored run opened read-only
   const [evidenceSessionId, setEvidenceSessionId] = useState<string | null>(null);
@@ -95,6 +100,17 @@ const QA_VISION = () => {
   const [isGeneratingReport, setIsGeneratingReport] = useState(false);
 
   useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('qa-vision-live-scope') || 'null');
+      const valid = Array.isArray(saved) ? LIVE_OPTIONS.map((o) => o.id).filter((id) => saved.includes(id)) : [];
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- browser storage exists only after hydration
+      if (valid.length && !sessionRef.current) setLiveScope(valid);
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
+
+  useEffect(() => {
     sessionRef.current = sessionId;
     viewRunRef.current = viewRun !== null;
   }, [sessionId, viewRun]);
@@ -108,12 +124,15 @@ const QA_VISION = () => {
     const socket: Socket = connectSocket({ path: '/socket.io', reconnection: true, reconnectionAttempts: 5 });
     socketRef.current = socket;
     // Live events only feed the live session; a stored run opened read-only is never touched
-    const mine = (data: any) => !viewRunRef.current && (!sessionRef.current || data?.sessionId === sessionRef.current);
+    const mine = (data: any) => !viewRunRef.current && !!sessionRef.current && data?.sessionId === sessionRef.current;
     socket.on('log', (data: any) => {
       if (data?.log && mine(data)) setLogs(prev => [data.log, ...prev].slice(0, 1000));
     });
     socket.on('mismatch', (data: any) => {
       if (data?.mismatch && mine(data)) setMismatches(prev => [data.mismatch, ...prev].slice(0, 500));
+    });
+    socket.on('step-result', (data: any) => {
+      if (data?.step && mine(data)) setLiveStep(data.step as LiveStep);
     });
     socket.on('mismatch-update', (data: any) => {
       const m = data?.mismatch;
@@ -192,6 +211,8 @@ const QA_VISION = () => {
         setLogs(prev => merge<LogEntry>(Array.isArray(s.logs) ? s.logs : [], prev).slice(0, 1000));
         setMismatches(prev => merge<Mismatch>(Array.isArray(s.mismatches) ? s.mismatches : [], prev).slice(0, 500));
         setOutOfSync(Boolean(s.outOfSync));
+        if (Array.isArray(s.scope) && s.scope.length) setLiveScope(s.scope);
+        if (s.lastStep) setLiveStep(s.lastStep);
         try {
           sessionStorage.setItem(SESSION_HINT_KEY, s.sessionId);
         } catch {
@@ -240,6 +261,7 @@ const QA_VISION = () => {
     frames.clear();
     setOutOfSync(false);
     setSelectedStep(null);
+    setLiveStep(null);
     addLog('Launching real session with recorder', 'Launching', 'Launching', 'info');
 
     try {
@@ -255,12 +277,22 @@ const QA_VISION = () => {
           safetyAllowlist: currentProfile.safetyAllowlist || [],
           ignoreRules: currentProfile.ignoreRules || [],
           profileId: currentProfile.id,
+          scope: liveScope,
         }),
       });
 
       const data = await res.json();
 
       if (res.ok && data.success && data.sessionId) {
+        // log lines written while the browsers were opening (before this tab knew its session id)
+        fetch('/api/session')
+          .then((r) => r.json())
+          .then((d) => {
+            const s = (Array.isArray(d?.sessions) ? d.sessions : []).find((x: any) => x.sessionId === data.sessionId);
+            if (s && sessionRef.current === data.sessionId)
+              setLogs(prev => [...prev, ...(s.logs as LogEntry[]).filter(l => !prev.some(q => q.id === l.id))].slice(0, 1000));
+          })
+          .catch(() => {});
         setSessionId(data.sessionId);
         sessionRef.current = data.sessionId;
         try {
@@ -296,6 +328,23 @@ const QA_VISION = () => {
     const res = await fetch('/api/session', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body) });
     const data = await res.json().catch(() => ({}));
     return { res, data };
+  };
+
+  // Options can change at any time; while comparing, the open page is compared again at once
+  const changeScope = async (next: LiveScope[]) => {
+    setLiveScope(next);
+    try {
+      localStorage.setItem('qa-vision-live-scope', JSON.stringify(next));
+    } catch {
+      /* storage unavailable */
+    }
+    if (!sessionId || !isRunning) return;
+    try {
+      const { res, data } = await postSession({ action: 'scope', sessionId, scope: next });
+      if (!res.ok) setStatus(`❌ Could not change the options: ${data?.error || 'HTTP ' + res.status}`);
+    } catch (e: any) {
+      setStatus(`❌ Could not change the options: ${e?.message || 'network error'}`);
+    }
   };
 
   // Ready -> running: aligns PROD to DEV's current page, then compares
@@ -889,7 +938,7 @@ const QA_VISION = () => {
 
           {/* Live Dashboard View */}
           {activeTab === 'dashboard' && (
-            <div className="flex-1 flex flex-col gap-4 p-6 overflow-auto">
+            <div className="flex-1 flex flex-col gap-4 p-6 overflow-auto [&>*]:shrink-0">
               {viewRun && (
                 <div data-testid="readonly-banner" className="flex items-center justify-between rounded-xl border border-amber-700/50 bg-amber-950/30 px-4 py-2 text-sm text-amber-200">
                   <span>Stored run &quot;{viewRun.projectName}&quot; (read-only)</span>
@@ -920,6 +969,20 @@ const QA_VISION = () => {
                     onStop: stopComparison,
                     onRestart: restartSession,
                   }}
+                />
+              )}
+              {!viewRun && (
+                <LiveStepCompare
+                  scope={liveScope}
+                  onScope={changeScope}
+                  step={liveStep}
+                  findings={mismatches}
+                  labelA={currentProfile?.labelA || 'DEV'}
+                  labelB={currentProfile?.labelB || 'PROD'}
+                  evidenceId={evidenceSessionId}
+                  selectedId={selectedMismatch?.id || null}
+                  onSelect={setSelectedMismatch}
+                  comparing={isRunning && phase === 'running'}
                 />
               )}
               <Timeline logs={logs} findings={mismatches} selectedStep={selectedStep} onSelectStep={setSelectedStep} />
