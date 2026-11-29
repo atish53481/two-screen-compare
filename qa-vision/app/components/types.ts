@@ -66,6 +66,7 @@ export type {
   ShotBBox,
   ShotCategory,
   ShotIgnoreRegion,
+  ShotRect,
   ShotReviewStatus,
   ShotSeverity,
   ShotSensitivity,

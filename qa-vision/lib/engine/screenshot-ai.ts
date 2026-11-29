@@ -123,6 +123,16 @@ async function callOpenAiCompatible(model: string, crops: Crop[], signal: AbortS
   return text;
 }
 
+/** Copy of the image with the given boxes painted black. */
+export function masked(img: RawImage, boxes: ShotRect[]): RawImage {
+  if (!boxes.length) return img;
+  const data = Buffer.from(img.data);
+  for (const b of boxes)
+    for (let y = Math.max(0, Math.floor(b.y) - 2); y < Math.min(img.height, b.y + b.height + 2); y++)
+      for (let x = Math.max(0, Math.floor(b.x) - 2); x < Math.min(img.width, b.x + b.width + 2); x++) data.fill(0, (y * img.width + x) * 4, (y * img.width + x) * 4 + 3);
+  return { data, width: img.width, height: img.height };
+}
+
 /** Mutates `result`: sets result.ai and attaches finding.ai readings. Never throws. */
 export async function explainWithAi(result: ScreenshotComparisonResult, dev: RawImage, prod: RawImage, timeoutMs = 60000): Promise<void> {
   const status = screenshotAiStatus();
@@ -136,18 +146,26 @@ export async function explainWithAi(result: ScreenshotComparisonResult, dev: Raw
     result.ai.note = 'No regions to explain.';
     return;
   }
-  const { prodScaleX, prodScaleY } = result.alignment;
+  const { prodScaleX, prodScaleY, prodOffsetX, prodOffsetY } = result.alignment;
   try {
+    // recognized secrets/personal data never leave the server, not even as pixels
+    dev = masked(dev, result.redaction.dev);
+    prod = masked(
+      prod,
+      result.pixelAnalysis
+        ? result.redaction.prod.map((r) => ({ x: (r.x - prodOffsetX) / prodScaleX, y: (r.y - prodOffsetY) / prodScaleY, width: r.width / prodScaleX, height: r.height / prodScaleY }))
+        : result.redaction.prod
+    );
     const crops: Crop[] = [];
     const scaled = (b: ShotRect, sx: number, sy: number): ShotRect => ({ x: Math.round(b.x * sx), y: Math.round(b.y * sy), width: Math.max(1, Math.round(b.width * sx)), height: Math.max(1, Math.round(b.height * sy)) });
     const clamp = (r: ShotRect, img: RawImage): ShotRect => ({
-      x: Math.min(r.x, img.width - 1), y: Math.min(r.y, img.height - 1),
-      width: Math.max(1, Math.min(r.width, img.width - Math.min(r.x, img.width - 1))),
-      height: Math.max(1, Math.min(r.height, img.height - Math.min(r.y, img.height - 1))),
+      x: Math.max(0, Math.min(r.x, img.width - 1)), y: Math.max(0, Math.min(r.y, img.height - 1)),
+      width: Math.max(1, Math.min(r.width, img.width - Math.max(0, Math.min(r.x, img.width - 1)))),
+      height: Math.max(1, Math.min(r.height, img.height - Math.max(0, Math.min(r.y, img.height - 1)))),
     });
     for (const f of targets) {
       // canvas rect (DEV pixel grid); PROD-only boxes mapped back from PROD pixels
-      const canvas = f.devBbox ? scaled(f.devBbox, 1, 1) : scaled(f.prodBbox!, 1 / prodScaleX, 1 / prodScaleY);
+      const canvas = f.devBbox ? scaled(f.devBbox, 1, 1) : scaled({ ...f.prodBbox!, x: f.prodBbox!.x - prodOffsetX, y: f.prodBbox!.y - prodOffsetY }, 1 / prodScaleX, 1 / prodScaleY);
       // With the pixel diff, both images are on the canvas. Without it (data only, different sizes) they are the
       // originals: crop each side at its own box.
       const devRect = canvas;

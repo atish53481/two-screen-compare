@@ -4,7 +4,7 @@
 
 **Project Root:** `C:\Users\amane\OneDrive - MetTel\Documents\App\Two Screen Compare\`
 
-**Current Status (verified 2026-11-27):** Live comparison feature as in "What works today". Two Screen Comparison tab implements the Data-First spec (section 8): selectable scope with Data & Text default, local OCR data extraction with exact DEV/PROD values, uncertain handling, ignored fields/regions, priority-ordered report and exports. See section 8 "Implementation status" for what is verified and the remaining limitations.
+**Current Status (verified 2026-11-29):** Live comparison feature as in "What works today". Two Screen Comparison tab implements the Data-First spec (section 8): selectable scope with Data & Text default, local OCR data extraction with exact DEV/PROD values, uncertain handling, ignored fields/regions, priority-ordered report and exports. See section 8 "Implementation status" for what is verified and the remaining limitations.
 
 ---
 
@@ -259,7 +259,23 @@ Code: `lib/engine/screenshot-ocr.ts` (local Tesseract OCR), `lib/engine/screensh
 | Concise summary + detailed export | UI test (HTML "Selected checks"/"Not checked", JSON `spec_findings` in the snake_case schema) |
 | Tests: matching, mismatched data, missing records, sort order, resolution, low quality, ignored regions/fields | `screenshot-data.test.js`, `screenshot-data-ocr.test.js` (fixtures in `public/test-screenshots/data/`, generator `scripts/make-data-screenshots.js`) |
 
-Remaining limitations (documented in the root README): OCR is English-only and can misread small/stylized/low-contrast text (flagged uncertain — e.g. white text on a light-grey disabled button); row/field matching is heuristic; chart plotted values are not read; numeric dates with ambiguous day/month are compared as text; CSS/form-state observations are visual estimates; ~2–4 s per comparison.
+**Gap pass 2026-11-29** (spec items found missing or wrong, now implemented). Code: `screenshot-align.ts`, `screenshot-controls.ts`, `screenshot-redact.ts`, `screenshot-edit.ts`.
+
+| Spec item | Verified by |
+|---|---|
+| Scroll positions / stable-landmark alignment; outside the shared area is uncertain, not missing | `screenshot-spec-gaps.test.js`, `screenshot-spec-gaps-ocr.test.js`, UI test |
+| Times, time zones, date/number locale, exact identifiers, signed and Indian-grouped amounts | `screenshot-spec-gaps.test.js` |
+| OCR readings editable by the user (raw reading kept, totals re-evaluated) | unit + UI test |
+| Crop control (original kept) | UI test |
+| Redaction of secrets (always) and personal data (configurable), masked exports and AI crops | unit, OCR and UI tests |
+| Checkbox/radio marks, missing controls and field values under Form Elements & States | unit, OCR and UI tests |
+| Chart/diagram labels under Images & Diagrams alone; changed shapes grouped per chart | `screenshot-spec-gaps-ocr.test.js` (labels) |
+| Moved vs missing/extra elements; layout pixel/percent thresholds | `screenshot-spec-gaps.test.js` |
+| Clear also resets settings (no stale exclusions) | UI test |
+
+Known failing on this date with and without this pass (live feature, out of scope for this tab): e2e `comparisons`, `expected-highlight`, `sync`; 4 live-frame checks in `test:ui`.
+
+Remaining limitations (documented in the root README): OCR is English-only and can misread small/stylized/low-contrast text (flagged uncertain — e.g. white text on a light-grey disabled button); row/field matching is heuristic; chart plotted values are not read; numeric dates with ambiguous day/month are compared as text unless a date order is set; thin line charts/outline diagrams may not be recognized; component overlap is not detected; PDF is via browser print; CSS/form-state observations are visual estimates; ~2–4 s per comparison.
 
 ### 9. Implementation instructions for Grok / coding agent
 You are modifying an existing QA Vision codebase. First inspect the current app architecture, routes, tabs, dependencies, API handlers, image-processing utilities, and existing report components. Do not rewrite the entire application or delete existing workflows.
@@ -273,7 +289,7 @@ Copy this document into the existing QA Vision skill's requirements or feature-s
 
 **This section supersedes the previous section 7. The Two Screen Comparison tab is now data-first per this specification. Existing deterministic pixelmatch + AI explanation features are retained as the foundation; the pipeline has been extended with selectable scope and prioritized data extraction where possible.**
 
-**Status:** Implemented 2026-11-27: data-first scope selection, local OCR (Tesseract) data extraction, deterministic pixel checks for the visual scopes, optional AI step. Verified by `tests/unit/screenshot-data.test.js`, `screenshot-data-ocr.test.js`, `screenshot-compare.test.js` and `npm run test:ui:screenshot` (headless Chromium against the running dashboard). See root README "Two Screen Comparison (screenshots)" for usage and limitations (PDF via browser print).  
+**Status:** Implemented 2026-11-27: data-first scope selection, local OCR (Tesseract) data extraction, deterministic pixel checks for the visual scopes, optional AI step. Verified by `tests/unit/screenshot-data.test.js`, `screenshot-data-ocr.test.js`, `screenshot-compare.test.js`, `screenshot-spec-gaps*.test.js` and `npm run test:ui:screenshot` (headless Chromium against the running dashboard). See root README "Two Screen Comparison (screenshots)" for usage and limitations (PDF via browser print).  
 **Priority:** New independent tab in the existing QA Vision application.  
 **Scope:** Compare two uploaded or pasted screenshots; **no live URLs, login, browser synchronization, or Playwright required for this tab.**  
 **Goal:** Add a tab named **Two Screen Comparison** to the existing QA Vision Master. A QA engineer provides a screenshot of a DEV page (new changes) and a screenshot of the corresponding known-good PROD page. The system identifies and explains visible matches and mismatches, highlights them on screenshots, and generates an evidence-based report. The existing application and other tabs must remain intact; do not depend on or repair the existing live comparison feature to deliver this tab.

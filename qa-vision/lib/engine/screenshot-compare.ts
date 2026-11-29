@@ -17,6 +17,7 @@ import sharp from 'sharp';
 import pixelmatch from 'pixelmatch';
 import {
   CATEGORY_SCOPE,
+  DEFAULT_LAYOUT_OPTIONS,
   DEFAULT_SHOT_SCOPE,
   DEFAULT_TEXT_OPTIONS,
   SHOT_LIMITS,
@@ -30,6 +31,7 @@ import {
   type ShotFindingStatus,
   type ShotIgnoreRegion,
   type ShotIgnoredLogEntry,
+  type ShotLayoutOptions,
   type ShotRect,
   type ShotScope,
   type ShotSensitivity,
@@ -37,8 +39,11 @@ import {
   type ShotTextOptions,
   type ShotValueType,
 } from './screenshot-types';
-import { OCR_ENGINE, ocrImage, ocrStatus } from './screenshot-ocr';
-import { diffData, type DataDiffResult, type Seg } from './screenshot-data';
+import { OCR_ENGINE, ocrImage, ocrStatus, type OcrResult } from './screenshot-ocr';
+import { buildRows, diffData, type DataDiffResult, type DataItem, type Seg } from './screenshot-data';
+import { estimateTransform, type ShotTransform } from './screenshot-align';
+import { boxDifference, controlKind, detectGraphics, detectToggle, enclosingControl } from './screenshot-controls';
+import { redactionBoxes, redactResult } from './screenshot-redact';
 
 export class ScreenshotInputError extends Error {
   constructor(
@@ -61,6 +66,10 @@ export interface CompareShotOptions {
   scope?: ShotScope[];
   /** Text/data matching rules for Data & Text. */
   text?: Partial<ShotTextOptions>;
+  /** Alignment & Layout thresholds. */
+  layout?: Partial<ShotLayoutOptions>;
+  /** Also redact personal data (emails, phone, card and ID numbers) from findings; secrets are always redacted. */
+  redactPii?: boolean;
   /** Set false to skip OCR (pixel-only; Data & Text then reports text changes as uncertain). */
   ocr?: boolean;
   sensitivity?: ShotSensitivity;
@@ -163,6 +172,49 @@ async function scaleRaw(img: RawImage, width: number, height: number): Promise<R
 
 async function rawToPng(img: RawImage): Promise<Buffer> {
   return sharp(img.data, { raw: { width: img.width, height: img.height, channels: 4 } }).png().toBuffer();
+}
+
+/**
+ * PROD placed on the DEV pixel grid: canvas px * scale + offset = PROD px. Uniform scale only. Pixels PROD does not
+ * cover are copied from DEV (so they never show as differences) and lie outside the returned `valid` area.
+ */
+async function placeProd(dev: RawImage, prod: RawImage, scale: number, offX: number, offY: number): Promise<{ img: RawImage; valid: ShotRect | null; scale: number; offX: number; offY: number }> {
+  let src = prod;
+  let k = 1;
+  if (scale !== 1) {
+    const w = Math.max(1, Math.round(prod.width / scale)), h = Math.max(1, Math.round(prod.height / scale));
+    src = await scaleRaw(prod, w, h);
+    k = prod.width / w;
+  }
+  const ox = Math.round(offX / k), oy = Math.round(offY / k);
+  const out = Buffer.from(dev.data);
+  const valid = clampRect({ x: -ox, y: -oy, width: src.width, height: src.height }, dev.width, dev.height);
+  if (valid)
+    for (let y = valid.y; y < valid.y + valid.height; y++) {
+      const from = ((y + oy) * src.width + valid.x + ox) * 4;
+      src.data.copy(out, (y * dev.width + valid.x) * 4, from, from + valid.width * 4);
+    }
+  return { img: { data: out, width: dev.width, height: dev.height }, valid, scale: k, offX: ox * k, offY: oy * k };
+}
+
+/** Landmark boxes are good to a pixel or two: settle the exact offset on the pixels. */
+async function refineOffset(dev: RawImage, prod: RawImage, t: ShotTransform): Promise<ShotTransform> {
+  const p = await placeProd(dev, prod, t.scale, t.dx, t.dy);
+  const r = p.valid && clampRect({ x: p.valid.x + 4, y: p.valid.y + 4, width: p.valid.width - 8, height: p.valid.height - 8 }, dev.width, dev.height);
+  if (!r) return t;
+  const step = Math.max(2, Math.ceil(Math.sqrt((r.width * r.height) / 150_000)));
+  const L = (img: RawImage, x: number, y: number) => {
+    const i = (y * img.width + x) * 4;
+    return luma(img.data[i], img.data[i + 1], img.data[i + 2]);
+  };
+  let best = { x: 0, y: 0, e: Infinity };
+  for (let dy = -3; dy <= 3; dy++)
+    for (let dx = -3; dx <= 3; dx++) {
+      let e = (Math.abs(dx) + Math.abs(dy)) * 1e-3;
+      for (let y = r.y; y < r.y + r.height; y += step) for (let x = r.x; x < r.x + r.width; x += step) e += Math.abs(L(dev, x, y) - L(p.img, x + dx, y + dy));
+      if (e < best.e) best = { x: dx, y: dy, e };
+    }
+  return { ...t, scale: p.scale, dx: p.offX + best.x * p.scale, dy: p.offY + best.y * p.scale };
 }
 
 const hex = (c: number[]) => '#' + c.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
@@ -439,7 +491,11 @@ export function classifyRegion(dev: RawImage, prod: RawImage, rect: ShotRect, pi
   if ((onlyDev || onlyProd) && rect.width * rect.height < 250_000) {
     const wide = pad(rect, 24, W, H);
     const s = findShiftCoarse(dev, prod, wide, 24);
-    if ((s.dx || s.dy) && s.err0 > 3 && s.err < s.err0 * 0.35 && s.err < 8) {
+    // the sampled search can step over thin outlines: the same amount of content must really be at the shifted place
+    const there = clampRect({ ...rect, x: rect.x + (onlyDev ? s.dx : -s.dx), y: rect.y + (onlyDev ? s.dy : -s.dy) }, W, H);
+    const inkThere = there ? ink(onlyDev ? prod : dev, there, onlyDev ? bgP : bgD).count : 0;
+    const found = inkThere >= 0.5 * (onlyDev ? inkD : inkP).count;
+    if (found && (s.dx || s.dy) && s.err0 > 3 && s.err < s.err0 * 0.35 && s.err < 8) {
       metrics.shiftX = s.dx;
       metrics.shiftY = s.dy;
       return {
@@ -456,9 +512,43 @@ export function classifyRegion(dev: RawImage, prod: RawImage, rect: ShotRect, pi
       };
     }
   }
+  const toggle = detectToggle(dev, prod, rect);
+  if (toggle) {
+    const inDev = toggle.checked === 'dev';
+    return {
+      ...base,
+      devRect: toggle.rect,
+      prodRect: toggle.rect,
+      side: 'both',
+      category: 'state',
+      title: `Checkbox/radio looks checked in ${inDev ? 'DEV' : 'PROD'}, unchecked in ${inDev ? 'PROD' : 'DEV'}`,
+      devObservation: `${inDev ? 'Marked/filled' : 'Empty'} control ${where}`,
+      prodObservation: inDev ? 'Empty control' : 'Marked/filled control',
+      evidence: 'A small outlined box is empty on one side and filled or marked on the other. Visual estimate from pixels, not the real checked state.',
+      confidence: 0.72,
+      severity: 'medium',
+    };
+  }
   if (onlyDev || onlyProd) {
     const s = onlyDev ? inkD : inkP;
     const r = s.bbox || rect;
+    const kind = controlKind(onlyDev ? dev : prod, r, onlyDev ? bgD : bgP);
+    if (kind) {
+      metrics.control = kind;
+      return {
+        ...base,
+        devRect: r,
+        prodRect: r,
+        side: onlyDev ? 'dev-only' : 'prod-only',
+        category: 'state',
+        title: onlyDev ? `Form control (${kind}) present in DEV, absent in PROD` : `Form control (${kind}) missing in DEV (present in PROD)`,
+        devObservation: onlyDev ? `Looks like a ${kind}, ${r.width}×${r.height}px at (${r.x}, ${r.y})` : `Only background (≈ ${hex(bgD)}) in this area`,
+        prodObservation: onlyProd ? `Looks like a ${kind}, ${r.width}×${r.height}px at (${r.x}, ${r.y})` : `Only background (≈ ${hex(bgP)}) in this area`,
+        evidence: 'An outlined or filled box with the shape of a form control exists on one side only. Visual estimate from pixels.',
+        confidence: 0.7,
+        severity: 'medium',
+      };
+    }
     const isText = textLike(s, r);
     return {
       ...base,
@@ -612,7 +702,7 @@ function stableId(category: string, r: ShotRect): string {
 }
 
 function toBBox(r: ShotRect, sx: number, sy: number, sw: number, sh: number): ShotBBox {
-  const x = Math.round(r.x * sx), y = Math.round(r.y * sy);
+  const x = Math.min(sw - 1, Math.max(0, Math.round(r.x * sx))), y = Math.min(sh - 1, Math.max(0, Math.round(r.y * sy)));
   return {
     x,
     y,
@@ -659,11 +749,59 @@ export function sanitizeTextOptions(input: unknown): ShotTextOptions {
     ignoreFields: Array.isArray(r.ignoreFields)
       ? r.ignoreFields.map((s) => String(s).trim().slice(0, 120)).filter(Boolean).slice(0, 50)
       : [],
+    dateOrder: r.dateOrder === 'mdy' || r.dateOrder === 'dmy' ? r.dateOrder : 'auto',
+    numberLocale: r.numberLocale === 'us' || r.numberLocale === 'eu' ? r.numberLocale : 'auto',
+    identifierMatching: r.identifierMatching === 'normalized' ? 'normalized' : 'exact',
   };
+}
+
+export function sanitizeLayoutOptions(input: unknown): ShotLayoutOptions {
+  const r = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const num = (v: unknown, d: number, hi: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(0, v)) : d);
+  return { minShiftPx: num(r.minShiftPx, DEFAULT_LAYOUT_OPTIONS.minShiftPx, 1000), minShiftPercent: num(r.minShiftPercent, DEFAULT_LAYOUT_OPTIONS.minShiftPercent, 100) };
+}
+
+/** A missing element and an extra one that look the same are one moved element (too far apart for a shift search). */
+function pairMoved(classified: ClassifiedRegion[], dev: RawImage, prod: RawImage): ClassifiedRegion[] {
+  const out = [...classified];
+  const solo = (side: ClassifiedRegion['side']) => out.filter((c) => c.side === side && (c.category === 'visual' || c.category === 'state') && c.rect.width * c.rect.height >= 144);
+  for (const d of solo('dev-only')) {
+    const same = solo('prod-only')
+      .filter((p) => Math.abs(p.prodRect.width - d.devRect.width) <= Math.max(2, d.devRect.width * 0.08) && Math.abs(p.prodRect.height - d.devRect.height) <= Math.max(2, d.devRect.height * 0.08))
+      .map((p) => ({ p, e: boxDifference(dev, d.devRect, prod, p.prodRect) }))
+      .filter((x) => x.e < 12)
+      .sort((x, y) => x.e - y.e)[0];
+    if (!same) continue;
+    const p = same.p;
+    const mx = p.prodRect.x - d.devRect.x, my = p.prodRect.y - d.devRect.y;
+    out.splice(out.indexOf(p), 1);
+    out[out.indexOf(d)] = {
+      ...d,
+      pixels: d.pixels + p.pixels,
+      side: 'both',
+      prodRect: p.prodRect,
+      category: 'layout',
+      title: 'Element moved (same content at a different position)',
+      devObservation: `At (${d.devRect.x}, ${d.devRect.y}), ${d.devRect.width}×${d.devRect.height}px`,
+      prodObservation: `At (${p.prodRect.x}, ${p.prodRect.y}), ${p.prodRect.width}×${p.prodRect.height}px`,
+      evidence: `The element absent from its PROD position was found in PROD offset by (${mx}, ${my})px; mean color difference ${same.e.toFixed(1)} of 255.`,
+      confidence: 0.78,
+      severity: 'medium',
+      metrics: { ...d.metrics, moveX: mx, moveY: my },
+    };
+  }
+  return out;
 }
 
 const intersectArea = (a: ShotRect, b: ShotRect) =>
   Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+
+/** "Acme Corpor…" vs "Acme Corporation": which side shows the shortened text, if any. */
+function clippedSide(dev: string, prod: string): 'DEV' | 'PROD' | null {
+  const base = (s: string) => s.replace(/\s*(…|\.{2,})$/, '');
+  const short = (a: string, b: string) => /(…|\.{2,})$/.test(a) && base(a).length >= 3 && b.length > base(a).length && b.toLowerCase().startsWith(base(a).toLowerCase());
+  return short(dev, prod) ? 'DEV' : short(prod, dev) ? 'PROD' : null;
+}
 
 const VALUE_TITLE: Record<ShotValueType, string> = {
   number: 'Number mismatch', currency: 'Amount mismatch', percent: 'Percentage mismatch', date: 'Date/time mismatch',
@@ -683,13 +821,15 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   if (!scope.length) throw new ScreenshotInputError('no-scope', 'Select at least one comparison category.');
   const has = (s: ShotScope) => scope.includes(s);
   const textOpts = sanitizeTextOptions(opts.text);
+  const layoutOpts = sanitizeLayoutOptions(opts.layout);
+  const redactPii = opts.redactPii === true;
   const sensitivity: ShotSensitivity = opts.sensitivity && SENSITIVITY[opts.sensitivity] ? opts.sensitivity : 'normal';
   const threshold =
     typeof opts.pixelThreshold === 'number' && opts.pixelThreshold >= 0 && opts.pixelThreshold <= 1
       ? opts.pixelThreshold
       : SENSITIVITY[sensitivity].threshold;
   const minRegion = SENSITIVITY[sensitivity].minRegion;
-  const alignment: ShotAlignment = opts.alignment || 'none';
+  let alignment: ShotAlignment = opts.alignment || 'none';
   const ignoreRegions = sanitizeIgnoreRegions(opts.ignoreRegions);
   const includeEvidence = opts.includeEvidence !== false;
   const devId = opts.devId || 'dev';
@@ -701,7 +841,7 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   ];
 
   const ocrSt = ocrStatus();
-  const wantOcr = opts.ocr !== false && (has('data_text') || has('css_styling') || has('images_diagrams'));
+  const wantOcr = opts.ocr !== false && (has('data_text') || has('css_styling') || has('images_diagrams') || has('form_states') || opts.alignment === 'landmarks' || redactPii);
   const ocrUsable = wantOcr && ocrSt.available;
   const pixelScopes = scope.some((s) => s !== 'data_text');
   const sameSize = dev0.width === prod0.width && dev0.height === prod0.height;
@@ -722,7 +862,7 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
     scope,
     ai: { requested: false, used: false, provider: null, model: null, note: 'AI not requested — deterministic comparison only.' },
   };
-  const settings = { sensitivity, pixelThreshold: threshold, minRegionPixels: minRegion, ignoreRegions, text: textOpts };
+  const settings = { sensitivity, pixelThreshold: threshold, minRegionPixels: minRegion, ignoreRegions, text: textOpts, layout: layoutOpts };
 
   if (!sameSize) {
     const aD = dev0.width / dev0.height, aP = prod0.width / prod0.height;
@@ -733,23 +873,59 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
       warnings.push(`Same aspect ratio at ${ratio.toFixed(2)}× size — likely a different device pixel ratio/zoom. "Scale PROD to DEV" fits this case.`);
   }
 
+  // ---- text first: it also provides the landmarks that tell how the screenshots are scrolled/zoomed
+  const ocrInfo: ScreenshotComparisonResult['ocr'] = {
+    requested: wantOcr, used: false, engine: null,
+    note: !wantOcr ? (opts.ocr === false ? 'OCR turned off for this comparison.' : 'OCR not needed for the selected checks.') : ocrSt.note,
+    devTextItems: 0, prodTextItems: 0, durationMs: 0,
+  };
+  let read: { od: OcrResult; op: OcrResult } | null = null;
+  let T: ShotTransform | null = null;
+  // skip the (slow) read when the answer will be "choose an alignment" anyway
+  if (ocrUsable && (sameSize || alignment !== 'none' || !pixelScopes)) {
+    try {
+      const od = await ocrImage(dev0);
+      const op = await ocrImage(prod0);
+      read = { od, op };
+      T = estimateTransform(od, op);
+      if (T && (T.scale !== 1 || T.dx || T.dy)) T = await refineOffset(dev0, prod0, T);
+    } catch (e) {
+      ocrInfo.note = `OCR failed (${String((e as Error)?.message || e).slice(0, 140)}).`;
+    }
+  }
+  const scrolled = !!T && T.scale === 1 && T.inliers >= T.total * 0.7 && (Math.abs(T.dx) > 2 || Math.abs(T.dy) > 2);
+  let placed = T && (alignment === 'landmarks' || (scrolled && alignment === 'none' && !pixelScopes)) ? await placeProd(dev0, prod0, T.scale, T.dx, T.dy) : null;
+  const overlapShare = placed?.valid ? (placed.valid.width * placed.valid.height) / (dev0.width * dev0.height) : 0;
+  let alignProblem: string | null = null;
+  if (alignment === 'landmarks') {
+    if (!read) alignProblem = `Automatic alignment needs OCR: ${ocrInfo.note}`;
+    else if (!placed) alignProblem = 'Automatic alignment found too few text landmarks common to both screenshots. Choose another alignment, or crop both screenshots to the same area.';
+    else if (overlapShare < 0.15) alignProblem = 'The screenshots barely overlap after alignment: they show different parts of the page. Re-capture or crop them to the same area.';
+  } else if (placed) {
+    if (overlapShare < 0.15) placed = null;
+    else alignment = 'landmarks'; // data only: an offset, nothing is resampled
+  } else if (scrolled && sameSize && alignment === 'none') {
+    warnings.push(`The screenshots look offset by (${Math.round(T!.dx)}, ${Math.round(T!.dy)})px (different scroll position): visual checks will report many false differences. Choose “Auto-align by landmarks” and compare again.`);
+  }
+
   // Data & Text alone is matched by content, so different sizes need no pixel alignment (when OCR can run).
-  const dataOnlyBySize = !sameSize && alignment === 'none' && !pixelScopes && ocrUsable;
-  if (!sameSize && alignment === 'none' && !dataOnlyBySize) {
+  const dataOnlyBySize = !sameSize && alignment === 'none' && !pixelScopes && !!read;
+  if ((!sameSize && alignment === 'none' && !dataOnlyBySize) || alignProblem) {
     return {
       ...base,
       status: 'alignment-required',
       canvas: { width: 0, height: 0 },
       alignment: {
         mode: 'none', required: true,
-        description: pixelScopes
+        description: alignProblem ? alignProblem : pixelScopes
           ? 'Choose an alignment: the screenshots have different sizes and a pixel-based check is selected.'
           : 'Choose an alignment: the screenshots have different sizes and OCR is unavailable, so text can only be compared by pixels.',
-        prodScaleX: 1, prodScaleY: 1,
+        prodScaleX: 1, prodScaleY: 1, prodOffsetX: 0, prodOffsetY: 0,
       },
+      redaction: { personalData: redactPii, dev: [], prod: [], note: 'Not run: alignment required first.' },
       settings,
       pixelAnalysis: false,
-      ocr: { requested: wantOcr, used: false, engine: null, note: ocrUsable ? 'Not run: alignment required first.' : ocrSt.note, devTextItems: 0, prodTextItems: 0, durationMs: 0 },
+      ocr: { requested: wantOcr, used: false, engine: null, note: read ? 'Text was read, but alignment is required first.' : ocrUsable ? 'Not run: alignment required first.' : ocrSt.note, devTextItems: 0, prodTextItems: 0, durationMs: 0 },
       warnings,
       findings: [],
       ignoredLog: [],
@@ -766,9 +942,24 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   // ---- alignment (originals are untouched; the client keeps them for display and export)
   let dev = dev0, prod = prod0;
   let prodScaleX = 1, prodScaleY = 1; // canvas -> PROD source
+  let prodOffsetX = 0, prodOffsetY = 0;
+  let validArea: ShotRect | null = null; // landmarks: the part of the canvas both screenshots cover
   let alignDesc = 'Same size — compared pixel for pixel.';
   const extraFindings: ClassifiedRegion[] = [];
-  if (dataOnlyBySize) {
+  if (placed) {
+    prod = placed.img;
+    prodScaleX = prodScaleY = placed.scale;
+    prodOffsetX = placed.offX;
+    prodOffsetY = placed.offY;
+    validArea = placed.valid;
+    const v = placed.valid!;
+    alignDesc = `Aligned by ${T!.inliers} of ${T!.total} text landmarks: PROD is ${placed.scale === 1 ? 'at the same scale' : `${placed.scale.toFixed(2)}× the DEV scale`}, offset by (${Math.round(prodOffsetX)}, ${Math.round(prodOffsetY)})px. The overlapping ${v.width}×${v.height}px area at (${v.x}, ${v.y}) was compared; originals are unchanged.`;
+    if (overlapShare < 0.999) {
+      warnings.push(`The screenshots show different scroll positions: ${Math.round(overlapShare * 100)}% of the DEV screenshot is also visible in PROD. Content outside the shared area was not compared.`);
+      limitations.push('Content visible in only one screenshot because of a different scroll position was not compared.');
+    }
+    if (placed.scale !== 1) limitations.push('PROD was resampled (evenly) to the DEV scale for the pixel diff; thin lines and text may show resampling noise.');
+  } else if (dataOnlyBySize) {
     prodScaleX = prod0.width / dev0.width;
     prodScaleY = prod0.height / dev0.height;
     alignDesc = 'Different sizes: only Data & Text is selected, so text was matched by content and the pixel diff was skipped.';
@@ -841,23 +1032,26 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   const ratio = pixelAnalysis ? changed / (W * H) : 0;
   if (pixelAnalysis) {
     groups = groupRegions(mask, W, H, minRegion);
-    if (ratio > 0.35) warnings.push(`${(ratio * 100).toFixed(0)}% of pixels differ — the screenshots may show different pages, scroll positions, zoom levels or loading states.`);
-    if (groups.length > MAX_REGIONS) warnings.push(`${groups.length} changed regions found; the ${MAX_REGIONS} largest are listed individually.`);
+    if (pixelScopes && ratio > 0.35) warnings.push(`${(ratio * 100).toFixed(0)}% of pixels differ — the screenshots may show different pages, scroll positions, zoom levels or loading states.`);
+    if (pixelScopes && groups.length > MAX_REGIONS) warnings.push(`${groups.length} changed regions found; the ${MAX_REGIONS} largest are listed individually.`);
     const kept = groups.length > MAX_REGIONS ? [...groups].sort((a, b) => b.pixels - a.pixels).slice(0, MAX_REGIONS) : groups;
     classified = kept.map((g) => classifyRegion(dev, prod, g.rect, g.pixels));
-    if (alignment === 'scale' && !sameSize) for (const c of classified) c.confidence = +(c.confidence - 0.12).toFixed(2);
+    classified = pairMoved(classified, dev, prod);
+    if ((alignment === 'scale' && !sameSize) || (placed && placed.scale !== 1)) for (const c of classified) c.confidence = +(c.confidence - 0.12).toFixed(2);
   }
   const regionPixels = groups.reduce((s, g) => s + g.pixels, 0);
 
   // canvas mapping: DEV source == canvas; PROD source = canvas * prodScale
   const devToCanvas = (r: ShotRect) => r;
-  const prodToCanvas = (r: ShotRect): ShotRect => ({ x: r.x / prodScaleX, y: r.y / prodScaleY, width: r.width / prodScaleX, height: r.height / prodScaleY });
+  const prodToCanvas = (r: ShotRect): ShotRect => ({ x: (r.x - prodOffsetX) / prodScaleX, y: (r.y - prodOffsetY) / prodScaleY, width: r.width / prodScaleX, height: r.height / prodScaleY });
+  const canvasToProd = (r: ShotRect): ShotRect => ({ x: r.x * prodScaleX + prodOffsetX, y: r.y * prodScaleY + prodOffsetY, width: r.width * prodScaleX, height: r.height * prodScaleY });
   const pixelUnchanged = pixelAnalysis
     ? (d: ShotRect | null, p: ShotRect | null): boolean => {
         const rs = [d && devToCanvas(d), p && prodToCanvas(p)].filter((x): x is ShotRect => !!x);
         if (!rs.length) return false;
         // a box outside the compared canvas (top-left alignment extra area) cannot be vouched for
-        if (rs.some((r) => r.x + r.width > W + 1 || r.y + r.height > H + 1)) return false;
+        const a = validArea || { x: 0, y: 0, width: W, height: H };
+        if (rs.some((r) => r.x < a.x - 1 || r.y < a.y - 1 || r.x + r.width > a.x + a.width + 1 || r.y + r.height > a.y + a.height + 1)) return false;
         const x0 = Math.min(...rs.map((r) => r.x)), y0 = Math.min(...rs.map((r) => r.y));
         const u = clampRect({ x: x0 - 2, y: y0 - 2, width: Math.max(...rs.map((r) => r.x + r.width)) - x0 + 4, height: Math.max(...rs.map((r) => r.y + r.height)) - y0 + 4 }, W, H);
         if (!u) return false;
@@ -869,22 +1063,17 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
 
   // ---- OCR + data comparison
   let data: DataDiffResult | null = null;
-  const ocrInfo: ScreenshotComparisonResult['ocr'] = {
-    requested: wantOcr, used: false, engine: null,
-    note: !wantOcr ? (opts.ocr === false ? 'OCR turned off for this comparison.' : 'OCR not needed for the selected checks.') : ocrSt.note,
-    devTextItems: 0, prodTextItems: 0, durationMs: 0,
-  };
-  if (ocrUsable) {
+  if (read) {
     try {
-      const [od, op] = [await ocrImage(dev0), await ocrImage(prod0)];
-      const scaleRect = (r: ShotRect): ShotRect => ({ x: r.x * prodScaleX, y: r.y * prodScaleY, width: r.width * prodScaleX, height: r.height * prodScaleY });
+      const { od, op } = read;
       if (dataOnlyBySize && ignoreRegions.length && Math.abs(prodScaleX - prodScaleY) / prodScaleX > 0.01)
         warnings.push('Ignore regions were drawn on DEV and mapped proportionally onto PROD; with different aspect ratios they may not cover the same content on PROD.');
       data = diffData({
         dev: od, prod: op, opts: textOpts,
         ignoreDev: ignoreRegions,
-        ignoreProd: ignoreRegions.map(scaleRect),
+        ignoreProd: ignoreRegions.map(canvasToProd),
         pixelUnchanged,
+        transform: T,
       });
       ignoredLog.forEach((l, i) => { l.suppressedTextItems = data!.ignoredByRegion[i] || 0; });
       for (const [side, q, bad] of [['DEV', data.quality.dev, data.quality.devUnreadable], ['PROD', data.quality.prod, data.quality.prodUnreadable]] as const)
@@ -901,13 +1090,13 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
         'Rows and fields are matched by visible content and layout (row keys, labels, column headers); unusual layouts may pair items differently — check the highlighted boxes.'
       );
     } catch (e) {
-      ocrInfo.note = `OCR failed (${String((e as Error)?.message || e).slice(0, 140)}).`;
+      ocrInfo.note = `Text comparison failed (${String((e as Error)?.message || e).slice(0, 140)}).`;
     }
   }
   if (has('data_text') && !ocrInfo.used) {
     limitations.push(`Data & Text is INCOMPLETE for this run: ${ocrInfo.note} Text changes are located by pixels and flagged for review, but their values are not extracted.`);
   }
-  if (has('images_diagrams')) limitations.push('Images & Diagrams: plotted chart values are not read from pixels; only visible labels/legend text and visual changes are compared.');
+  if (has('images_diagrams')) limitations.push('Images & Diagrams: plotted chart values are not read from pixels (treat them as uncertain); only visible labels/legend text and visual changes are compared. Chart areas are found by solid shapes, so thin line charts and outline-only diagrams may not be recognized as one area.');
   if (has('css_styling') || has('form_states'))
     limitations.push('Colors are sampled from pixels; font size/weight and enabled/disabled states are visual estimates, not verified CSS or DOM facts.');
   limitations.push('Pixel identity or matching text does not prove functional correctness.');
@@ -916,26 +1105,48 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   type Draft = Omit<ScreenshotFinding, 'id' | 'number' | 'code'> & { _rect: ShotRect };
   const drafts: Draft[] = [];
 
-  if (has('data_text') && data) {
+  // chart/image areas (Images & Diagrams) and outlined form controls (Form Elements & States), in source pixels
+  const boxesOf = (o: OcrResult) => o.lines.flatMap((l) => l.words.filter((w) => w.conf >= 60).map((w) => w.bbox));
+  const graphics = has('images_diagrams') ? { dev: detectGraphics(dev0, read ? boxesOf(read.od) : []), prod: detectGraphics(prod0, read ? boxesOf(read.op) : []) } : { dev: [], prod: [] };
+  const GRAPHIC_PAD = 28; // axis labels and legends sit just outside the plotted area
+  const graphicAt = (b: ShotRect | null, gs: ShotRect[], padPx = GRAPHIC_PAD) => {
+    if (!b) return undefined;
+    const cx = b.x + b.width / 2, cy = b.y + b.height / 2;
+    return gs.find((g) => cx >= g.x - padPx && cx <= g.x + g.width + padPx && cy >= g.y - padPx && cy <= g.y + g.height + padPx);
+  };
+  /** Which selected scope reports a text difference: Data & Text owns it; otherwise charts and form controls may. */
+  const ownerOf = (it: DataItem): { scope: ShotScope; category: ShotCategory; what: string | null } | null => {
+    const inGraphic = !!graphicAt(it.devBox, graphics.dev) || !!graphicAt(it.prodBox, graphics.prod);
+    const inControl = () => (!!it.devBox && !!enclosingControl(dev0, it.devBox)) || (!!it.prodBox && !!enclosingControl(prod0, it.prodBox));
+    if (has('data_text')) return { scope: 'data_text', category: it.valueType === 'text' && !it.record ? 'text' : 'data', what: inGraphic ? 'Chart/diagram' : null };
+    if (inGraphic) return { scope: 'images_diagrams', category: 'visual', what: 'Chart/diagram label' };
+    if (has('form_states') && inControl()) return { scope: 'form_states', category: 'state', what: 'Form field value/placeholder' };
+    return null;
+  };
+  if (data) {
     for (const it of data.items) {
+      const owner = ownerOf(it);
+      if (!owner) continue;
       const missing = it.kind === 'missing-in-dev', extra = it.kind === 'extra-in-dev', unsure = it.kind === 'uncertain';
-      const what = it.record ? `record${it.field ? ` “${it.field}”` : ''}` : it.field ? `“${it.field}”` : it.valueType === 'text' ? 'text' : it.valueType;
+      const own = owner.scope !== 'data_text';
+      const what = own ? owner.what!.toLowerCase() : it.record ? `record${it.field ? ` “${it.field}”` : ''}` : it.field ? `“${it.field}”` : it.valueType === 'text' ? 'text' : it.valueType;
       const title = unsure
         ? `Uncertain — needs review: ${it.field ? `“${it.field}”` : it.devValue ?? it.prodValue}`
         : missing ? `Missing in DEV: ${what}`
         : extra ? `Extra in DEV (not in PROD): ${what}`
-        : `${VALUE_TITLE[it.valueType]}${it.field ? ` — ${it.field}` : ''}`;
+        : `${own ? `${owner.what} differs` : VALUE_TITLE[it.valueType]}${it.field ? ` — ${it.field}` : ''}`;
       const devBbox = it.devBox ? toBBox(it.devBox, 1, 1, dev0.width, dev0.height) : null;
       const prodBbox = it.prodBox ? toBBox(it.prodBox, 1, 1, prod0.width, prod0.height) : null;
       const high = it.record || ['number', 'currency', 'percent', 'identifier', 'date'].includes(it.valueType);
+      const clipped = !unsure && it.devValue && it.prodValue ? clippedSide(it.devValue, it.prodValue) : null;
       drafts.push({
         _rect: it.devBox || prodToCanvas(it.prodBox!),
-        scope: 'data_text',
+        scope: owner.scope,
         status: it.kind,
-        category: it.valueType === 'text' && !it.record ? 'text' : 'data',
+        category: owner.category,
         title,
         field: it.field || undefined,
-        pageSection: it.section || undefined,
+        pageSection: [owner.what, it.section].filter(Boolean).join(' / ') || undefined,
         devValue: it.devValue,
         prodValue: it.prodValue,
         valueType: it.valueType,
@@ -944,12 +1155,12 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
         prodObservation: it.prodValue !== null ? `“${it.prodValue}”` : 'Not found',
         devBbox,
         prodBbox,
-        evidence: it.explanation,
+        evidence: it.explanation + (clipped ? ` The ${clipped} text is a shortened form of the other side: it may be truncated or clipped.` : ''),
         confidence: Math.max(0.05, Math.min(0.99, it.confidence)),
-        severitySuggestion: unsure ? 'low' : high ? 'high' : it.valueType === 'status' || missing || extra ? 'medium' : 'medium',
+        severitySuggestion: unsure ? 'low' : high ? 'high' : 'medium',
         reviewStatus: 'needs-review',
         reviewNote: unsure
-          ? 'OCR could not read this confidently — compare the highlighted boxes before deciding.'
+          ? 'Not confirmed by OCR — compare the highlighted boxes, and correct the reading if it is wrong.'
           : missing || extra
             ? 'Confirm whether this item is expected to differ between DEV and PROD.'
             : 'Confirm whether DEV is expected to contain different test data.',
@@ -958,7 +1169,7 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
       });
     }
   }
-  const dataBoxes = drafts.filter((d) => d.scope === 'data_text');
+  const dataBoxes = drafts.filter((d) => d.devValue !== undefined || d.prodValue !== undefined);
   const segCovers = (segs: Seg[], b: ShotRect | null) => !!b && segs.some((s) => intersectArea(s.bbox, b) > 0.2 * s.bbox.width * s.bbox.height);
   /** Share of a pixel region (canvas px) lying inside any data finding's box on either side. */
   const coveredByData = (c: ClassifiedRegion, frac: number) =>
@@ -978,13 +1189,47 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   /** Every text item touching the region (even a few changed glyphs inside a long value). */
   const textAt = (segs: Seg[], b: ShotRect) => segs.filter((s) => intersectArea(s.bbox, b) > 0).map((s) => s.text).join(' | ');
 
-  for (const c of [...classified, ...extraFindings]) {
+  // several changed shapes inside one chart/image are one finding
+  if (has('images_diagrams')) {
+    const prodCanvas = graphics.prod.map(prodToCanvas);
+    for (const g of [...graphics.dev, ...prodCanvas]) {
+      const parts = classified.filter((c) => c.category === 'visual' && graphicAt(c.rect, [g], 4));
+      if (!parts.length) continue;
+      const x = Math.min(...parts.map((c) => c.rect.x)), y = Math.min(...parts.map((c) => c.rect.y));
+      const u: ShotRect = { x, y, width: Math.max(...parts.map((c) => c.rect.x + c.rect.width)) - x, height: Math.max(...parts.map((c) => c.rect.y + c.rect.height)) - y };
+      const both = !!graphicAt(u, graphics.dev, 4) && !!graphicAt(u, prodCanvas, 4);
+      if (!both && parts.length < 2) continue;
+      const side = both || new Set(parts.map((c) => c.side)).size > 1 ? 'both' : parts[0].side;
+      classified = classified.filter((c) => !parts.includes(c));
+      classified.push({
+        ...parts[0],
+        rect: u, devRect: u, prodRect: u, side,
+        pixels: parts.reduce((n, c) => n + c.pixels, 0),
+        title: side === 'both' ? 'Chart or image content differs' : side === 'dev-only' ? 'Chart or image present in DEV, absent in PROD' : 'Chart or image missing in DEV (present in PROD)',
+        evidence: `${parts.length} changed shape(s) inside one chart/image area. ${parts[0].evidence} Plotted values cannot be read from pixels: whether the underlying values differ is uncertain.`,
+        confidence: Math.max(...parts.map((c) => c.confidence)),
+        severity: parts.some((c) => c.severity !== 'low') || both ? 'medium' : 'low',
+      });
+    }
+  }
+  const shiftTooSmall = (c: ClassifiedRegion) => {
+    const mx = c.metrics.shiftX ?? c.metrics.moveX, my = c.metrics.shiftY ?? c.metrics.moveY;
+    if (c.category !== 'layout' || mx === undefined || my === undefined) return false;
+    const x = Math.abs(Number(mx)), y = Math.abs(Number(my));
+    return Math.max(x, y) < layoutOpts.minShiftPx || Math.max((x * 100) / W, (y * 100) / H) < layoutOpts.minShiftPercent;
+  };
+
+  // Data & Text reports text that was read. Pixels only add an "uncertain" item when a spot OCR cannot read changed on an
+  // otherwise identical page; on restyled pages everything differs, so such areas are at most counted in the limitations.
+  let unreadAreas = 0;
+  for (const c of data && !pixelScopes && ratio > 0.05 ? [] : [...classified, ...extraFindings]) {
+    if (shiftTooSmall(c)) continue;
     let category = c.category;
     let title = c.title;
     let evidence = c.evidence;
     let status: ShotFindingStatus = c.side === 'dev-only' ? 'extra-in-dev' : c.side === 'prod-only' ? 'missing-in-dev' : 'mismatch';
     let confidence = c.confidence;
-    const prodSrcRect: ShotRect = { x: c.prodRect.x * prodScaleX, y: c.prodRect.y * prodScaleY, width: c.prodRect.width * prodScaleX, height: c.prodRect.height * prodScaleY };
+    const prodSrcRect: ShotRect = canvasToProd(c.prodRect);
     if (data) {
       // one wrong value must not also appear as pixel/CSS findings
       if (coveredByData(c, category === 'text' ? 0.05 : 0.5)) continue;
@@ -1014,9 +1259,14 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
           title = 'Thin line/edge differs';
           evidence = `${c.evidence} The changed area is only ${c.rect.width}×${c.rect.height}px — a border, rule or edge, not text.`;
         } else {
+          // only on a page that is otherwise the same is an unreadable change a likely value change; else it is styling
+          if (ratio > 0.05 || c.side !== 'both') {
+            unreadAreas++;
+            continue;
+          }
           status = 'uncertain';
-          title = `Uncertain — text-like change OCR could not read`;
-          evidence = `${c.evidence} OCR found no readable text here on either side; compare the crops visually.`;
+          title = 'Uncertain — text-like change OCR could not read';
+          evidence = `${c.evidence} The rest of the page is unchanged, but OCR found no readable text here on either side; compare the crops visually.`;
           confidence = Math.min(confidence, 0.5);
         }
       } else if (category === 'visual' && has('images_diagrams')) {
@@ -1039,7 +1289,7 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
       devObservation: c.devObservation,
       prodObservation: c.prodObservation,
       devBbox: c.side === 'prod-only' ? null : toBBox(c.devRect, 1, 1, dev0.width, dev0.height),
-      prodBbox: c.side === 'dev-only' ? null : toBBox(c.prodRect, prodScaleX, prodScaleY, prod0.width, prod0.height),
+      prodBbox: c.side === 'dev-only' ? null : toBBox(prodSrcRect, 1, 1, prod0.width, prod0.height),
       evidence,
       confidence: Math.max(0.05, Math.min(0.99, confidence)),
       severitySuggestion: sc === 'data_text' || sc === 'images_diagrams' ? c.severity : c.severity === 'high' ? 'medium' : c.severity,
@@ -1049,6 +1299,33 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
       metrics: c.metrics,
     });
   }
+
+  if (has('data_text') && data)
+    limitations.push(`Text that OCR cannot read in either screenshot is not compared.${unreadAreas ? ` ${unreadAreas} changed text-like area(s) could not be read: check them visually.` : ''}`);
+
+  // nothing read means nothing compared: never a pass
+  const blind = !!data && has('data_text') && data.devItems + data.prodItems === 0 && data.ignoredFields.every((f) => !f.devItems.length && !f.prodItems.length);
+  // too little text to vouch for the page while marks stayed unreadable
+  const marksLeft = (read?.od.unread?.length || 0) + (read?.op.unread?.length || 0);
+  const sparse = !!data && has('data_text') && !blind && marksLeft > 0 && Math.min(data.devItems, data.prodItems) < 8 && !drafts.some((d) => d.scope === 'data_text');
+  if (blind || (sparse && ratio > 0))
+    drafts.push({
+      _rect: { x: 0, y: 0, width: dev0.width, height: dev0.height },
+      scope: 'data_text',
+      status: 'uncertain',
+      category: 'text',
+      title: blind ? 'Uncertain — no text could be read in either screenshot' : 'Uncertain — some characters could not be read',
+      devObservation: `${data!.devItems} text item(s) read, ${read?.od.unread?.length || 0} unreadable mark(s)`,
+      prodObservation: `${data!.prodItems} text item(s) read, ${read?.op.unread?.length || 0} unreadable mark(s)`,
+      devBbox: toBBox(read?.od.unread?.[0] || { x: 0, y: 0, width: dev0.width, height: dev0.height }, 1, 1, dev0.width, dev0.height),
+      prodBbox: toBBox(read?.op.unread?.[0] || { x: 0, y: 0, width: prod0.width, height: prod0.height }, 1, 1, prod0.width, prod0.height),
+      evidence: 'The data was not fully compared, so this is not reported as a match. Use a larger or sharper capture, or compare the screenshots visually.',
+      confidence: 0.3,
+      severitySuggestion: 'medium',
+      reviewStatus: 'needs-review',
+      ignoredByRule: null,
+      imageIds,
+    });
 
   // ---- group repetitive optional findings (a font change touches every label; a taller header shifts the whole
   //      page) into one finding listing the locations, so styling noise never floods the report
@@ -1110,7 +1387,7 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
     return { id: stableId(`${d.category}:${d.title}`, _rect), number: i + 1, code: `${prefix}-${String(counters[prefix]).padStart(3, '0')}`, ...d };
   });
 
-  if (pixelAnalysis && groups.length > MAX_REGIONS) {
+  if (pixelScopes && pixelAnalysis && groups.length > MAX_REGIONS) {
     const rest = groups.length - MAX_REGIONS;
     findings.push({
       id: stableId('visual', { x: -1, y: -1, width: rest, height: 0 }),
@@ -1136,7 +1413,7 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
         log.suppressedTextItems ? `${log.suppressedTextItems} text item(s) excluded from the data comparison` : null,
       ].filter(Boolean).join('; ') || 'Nothing inside this region',
       devBbox: toBBox(log.rect, 1, 1, dev0.width, dev0.height),
-      prodBbox: toBBox(log.rect, prodScaleX, prodScaleY, prod0.width, prod0.height),
+      prodBbox: toBBox(canvasToProd(log.rect), 1, 1, prod0.width, prod0.height),
       evidence: 'User-configured ignore region (e.g. clock, avatar, rotating banner).',
       confidence: 1,
       severitySuggestion: 'low',
@@ -1161,11 +1438,11 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
       devObservation: `Checked: ${scope.map((s) => SHOT_SCOPE_INFO[s].label).join(', ')}`,
       prodObservation: [
         data ? `${data.matched} text item(s) matched` : null,
-        pixelAnalysis ? (changed ? `${changed.toLocaleString()} isolated pixels below the region threshold` : 'No differing pixels') : 'Pixel diff skipped (different sizes, data only)',
+        !pixelScopes && data ? 'Colors, fonts and layout not compared' : pixelAnalysis ? (changed ? `${changed.toLocaleString()} isolated pixels below the region threshold` : 'No differing pixels') : 'Pixel diff skipped (different sizes, data only)',
       ].filter(Boolean).join(' · '),
       devBbox: null,
       prodBbox: null,
-      evidence: pixelAnalysis ? `pixelmatch threshold ${threshold}, minimum region ${minRegion}px, anti-aliasing excluded.` : 'Text matched by content.',
+      evidence: pixelAnalysis && (pixelScopes || !data) ? `pixelmatch threshold ${threshold}, minimum region ${minRegion}px, anti-aliasing excluded.` : 'Text matched by content. Text that OCR cannot read is not compared.',
       confidence: 0.95,
       severitySuggestion: 'low',
       reviewStatus: 'expected',
@@ -1193,6 +1470,17 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
   }
 
   // ---- evidence images
+  // secrets (and, if configured, personal data) are removed from the report texts; boxes are masked in exported images
+  const redaction: ScreenshotComparisonResult['redaction'] = {
+    personalData: redactPii,
+    dev: read ? redactionBoxes(buildRows(read.od.lines), redactPii) : [],
+    prod: read ? redactionBoxes(buildRows(read.op.lines), redactPii) : [],
+    note: '',
+  };
+  redaction.note = read
+    ? `Secrets${redactPii ? ' and personal data' : ''} recognized in the text are redacted in findings and masked in exported images (${redaction.dev.length} DEV / ${redaction.prod.length} PROD areas). Recognition depends on OCR and is not exhaustive.`
+    : 'Text was not read in this run, so the screenshots were not scanned for secrets or personal data: images in exports are unmasked.';
+
   const evidence: ScreenshotComparisonResult['evidence'] = {};
   if (includeEvidence && pixelAnalysis) {
     const ov = Buffer.alloc(W * H * 4);
@@ -1217,20 +1505,26 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
           ov[p + 2] = Math.min(255, ov[p + 2] + 70);
         }
     }
+    for (const b of [...redaction.dev, ...redaction.prod.map(prodToCanvas)]) {
+      const r = clampRect(b, W, H);
+      if (!r) continue;
+      for (let y = r.y; y < r.y + r.height; y++) for (let x = r.x; x < r.x + r.width; x++) ov.fill(0, (y * W + x) * 4, (y * W + x) * 4 + 3);
+    }
     evidence.diffPngBase64 = (await rawToPng({ data: ov, width: W, height: H })).toString('base64');
-    if (!sameSize) {
+    if (!sameSize || placed) {
       evidence.devCanvasPngBase64 = (await rawToPng(dev)).toString('base64');
       evidence.prodCanvasPngBase64 = (await rawToPng(prod)).toString('base64');
     }
   }
 
   const all = findings.filter((f) => f.number > 0);
-  return {
+  const result: ScreenshotComparisonResult = {
     ...base,
     status,
     canvas: { width: W, height: H },
-    alignment: { mode: sameSize || dataOnlyBySize ? 'none' : alignment, required: false, description: alignDesc, prodScaleX, prodScaleY },
+    alignment: { mode: placed ? 'landmarks' : sameSize || dataOnlyBySize ? 'none' : alignment, required: false, description: alignDesc, prodScaleX, prodScaleY, prodOffsetX, prodOffsetY },
     settings,
+    redaction,
     pixelAnalysis,
     ocr: ocrInfo,
     warnings,
@@ -1255,6 +1549,8 @@ export async function compareRaw(dev0: RawImage, prod0: RawImage, opts: CompareS
     },
     evidence,
   };
+  redactResult(result, redactPii);
+  return result;
 }
 
 /** Canvas-space images and regions the optional AI step needs (kept out of the JSON result). */
@@ -1262,6 +1558,10 @@ export async function alignedPair(devBuf: Buffer, prodBuf: Buffer, result: Scree
   const dev0 = await decodeScreenshot(devBuf, 'DEV');
   const prod0 = await decodeScreenshot(prodBuf, 'PROD');
   const { width, height } = result.canvas;
+  if (result.alignment.mode === 'landmarks') {
+    const a = result.alignment;
+    return { dev: dev0, prod: (await placeProd(dev0, prod0, a.prodScaleX, a.prodOffsetX, a.prodOffsetY)).img };
+  }
   if (!result.pixelAnalysis || (dev0.width === prod0.width && dev0.height === prod0.height)) return { dev: dev0, prod: prod0 };
   if (result.alignment.mode === 'scale') return { dev: dev0, prod: await scaleRaw(prod0, width, height) };
   return {
