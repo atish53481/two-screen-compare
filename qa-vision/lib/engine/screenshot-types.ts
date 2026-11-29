@@ -44,12 +44,29 @@ export interface ShotTextOptions {
   minConfidence: number;
   /** Labels/text to exclude (case-insensitive substring, or /regex/). Logged in the report. */
   ignoreFields: string[];
+  /** Order of day and month in numeric dates. auto: only unambiguous dates are interpreted, the rest compared as text. */
+  dateOrder: 'auto' | 'mdy' | 'dmy';
+  /** auto: guess from the separators. us: 1,250.50. eu: 1.250,50. */
+  numberLocale: 'auto' | 'us' | 'eu';
+  /** exact: IDs must match character by character (OCR spacing aside). normalized: case is ignored too. */
+  identifierMatching: 'exact' | 'normalized';
 }
-export const DEFAULT_TEXT_OPTIONS: ShotTextOptions = { matching: 'normalized', caseSensitive: false, numericTolerance: 0, minConfidence: 60, ignoreFields: [] };
+export const DEFAULT_TEXT_OPTIONS: ShotTextOptions = {
+  matching: 'normalized', caseSensitive: false, numericTolerance: 0, minConfidence: 60, ignoreFields: [],
+  dateOrder: 'auto', numberLocale: 'auto', identifierMatching: 'exact',
+};
+/** Alignment & Layout: position shifts below either threshold are not reported (0 = report all). */
+export interface ShotLayoutOptions {
+  minShiftPx: number;
+  /** Percent of the screenshot's width/height. */
+  minShiftPercent: number;
+}
+export const DEFAULT_LAYOUT_OPTIONS: ShotLayoutOptions = { minShiftPx: 2, minShiftPercent: 0 };
 export type ShotSeverity = 'low' | 'medium' | 'high';
 export type ShotSensitivity = 'strict' | 'normal' | 'relaxed';
-/** How to compare screenshots of different sizes. 'none' refuses and asks the user to choose. */
-export type ShotAlignment = 'none' | 'top-left' | 'scale';
+/** How to line the screenshots up. 'none' refuses different sizes and asks the user to choose; 'landmarks' finds the
+ *  scroll offset/zoom from text readable on both sides. */
+export type ShotAlignment = 'none' | 'top-left' | 'scale' | 'landmarks';
 
 export interface ShotRect {
   x: number;
@@ -110,6 +127,8 @@ export interface ScreenshotFinding {
   imageIds: { dev: string; prod: string };
   /** Measured values behind the finding (sampled colors, pixel counts, offsets). Never invented CSS/DOM values. */
   metrics?: Record<string, string | number>;
+  /** Raw OCR values, present when the reviewer corrected the reading. */
+  ocrReading?: { dev: string | null; prod: string | null };
   /** Optional, advisory only: present when the user consented to AI and a vision model answered. */
   ai?: ShotAiReading;
 }
@@ -149,7 +168,7 @@ export interface ScreenshotComparisonResult {
   prodDimensions: { width: number; height: number };
   /** The pixel grid both images were compared on. */
   canvas: { width: number; height: number };
-  alignment: { mode: ShotAlignment; required: boolean; description: string; prodScaleX: number; prodScaleY: number };
+  alignment: { mode: ShotAlignment; required: boolean; description: string; prodScaleX: number; prodScaleY: number; /** PROD px = canvas px * scale + offset. */ prodOffsetX: number; prodOffsetY: number };
   /** Selected comparison scopes; nothing outside them was run or reported. */
   scope: ShotScope[];
   settings: {
@@ -158,7 +177,10 @@ export interface ScreenshotComparisonResult {
     minRegionPixels: number;
     ignoreRegions: ShotIgnoreRegion[];
     text: ShotTextOptions;
+    layout: ShotLayoutOptions;
   };
+  /** Text redacted from the findings; boxes are masked in exported images. Secrets always, personal data if enabled. */
+  redaction: { personalData: boolean; dev: ShotRect[]; prod: ShotRect[]; note: string };
   /** Whether the pixel diff ran (skipped when only Data & Text is selected and the sizes differ). */
   pixelAnalysis: boolean;
   ocr: { requested: boolean; used: boolean; engine: string | null; note: string; devTextItems: number; prodTextItems: number; durationMs: number };

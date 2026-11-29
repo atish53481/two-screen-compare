@@ -335,6 +335,73 @@ function assert(c, msg) {
     await T('scope-images_diagrams').uncheck();
   });
 
+  await step('scrolled capture: auto-aligned, one real mismatch, highlighted on both panes', async () => {
+    await loadPair('dev-scrolled-changed.png');
+    await T('compare').click();
+    await waitResult();
+    assert((await mismatchCount()) === 1, 'one mismatch, got ' + (await mismatchCount()));
+    assert((await T('dev-value-1').textContent()) === '$2,999.00' && (await T('prod-value-1').textContent()) === '$2,640.00', 'values');
+    assert(/different scroll positions/.test(await T('warnings').textContent()), 'offset explained');
+    await T('finding-1').click();
+    for (const side of ['dev', 'prod']) {
+      const pane = await T(`viewer-${side}`).boundingBox();
+      const b = await T(`anno-${side}-1`).locator('rect').nth(1).boundingBox();
+      assert(b && b.x >= pane.x - 1 && b.x + b.width <= pane.x + pane.width + 1 && b.y >= pane.y - 1 && b.y + b.height <= pane.y + pane.height + 1, `${side} box visible in pane`);
+    }
+    await shot('09-scrolled');
+  });
+
+  await step('editable reading: correction re-compares, keeps the raw OCR value and reaches the export', async () => {
+    await T('edit-1').click();
+    await T('edit-dev-1').fill('$2,640.00');
+    await T('edit-save-1').click();
+    assert((await T('status-1').textContent()) === 'Matched', 'status after correction');
+    assert((await mismatchCount()) === 0, 'totals follow');
+    assert(/2,999/.test(await T('ocr-raw-1').textContent()), 'raw reading kept');
+    const [dj] = await Promise.all([page.waitForEvent('download'), T('export-json').click()]);
+    const json = JSON.parse(fs.readFileSync(await dj.path(), 'utf8'));
+    assert(json.summary.confirmedMismatches === 0 && json.spec_findings[0].ocr_reading.dev === '$2,999.00', 'export: ' + JSON.stringify(json.spec_findings[0]));
+  });
+
+  await step('crop and undo crop', async () => {
+    await T('crop-dev').click();
+    await T('preview-dev').scrollIntoViewIfNeeded();
+    const im = await T('preview-dev').boundingBox();
+    await page.mouse.move(im.x + 10, im.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(im.x + im.width / 2, im.y + im.height / 2, { steps: 6 });
+    await page.mouse.up();
+    await T('uncrop-dev').waitFor();
+    assert(/crop/.test(await T('meta-dev').textContent()) && !/1000×640/.test(await T('meta-dev').textContent()), 'cropped size shown');
+    assert(!(await T('results').count()), 'old result cleared');
+    await T('uncrop-dev').click();
+    await page.waitForFunction(() => /1000×640/.test(document.querySelector('[data-testid="meta-dev"]')?.textContent || ''));
+  });
+
+  await step('form states alone: checkbox and field value; redaction masks findings and exports', async () => {
+    await T('scope-data_text').uncheck();
+    await T('scope-form_states').check();
+    await loadPair('dev-form-state.png');
+    await T('compare').click();
+    await waitResult();
+    assert(/Checkbox\/radio looks checked in PROD/.test(await T('findings').textContent()), 'checkbox finding');
+    await loadPair('dev-form-fields.png', 'prod-form-fields.png');
+    await T('opt-redact').check();
+    await T('compare').click();
+    await waitResult();
+    assert(/redacted email/.test(await T('dev-value-1').textContent()), 'redacted value');
+    const [dh] = await Promise.all([page.waitForEvent('download'), T('export-html').click()]);
+    assert(!/jane@acme|john@acme/.test(fs.readFileSync(await dh.path(), 'utf8')), 'no e-mail text in the report');
+    await shot('10-redacted');
+  });
+
+  await step('Clear also resets comparison settings', async () => {
+    await T('opt-ignore-fields').fill('Active Users');
+    await T('opt-shift-px').fill('9');
+    await T('reset').click();
+    assert((await T('opt-ignore-fields').inputValue()) === '' && (await T('opt-shift-px').inputValue()) === '2' && !(await T('opt-redact').isChecked()), 'settings reset');
+  });
+
   await step('AI unavailable → deterministic note, consent box disabled', async () => {
     const ai = await (await page.request.get(`${BASE}/api/screenshot-compare`)).json();
     if (ai.ai.configured) return console.log('      (AI configured on this server: skipped)');

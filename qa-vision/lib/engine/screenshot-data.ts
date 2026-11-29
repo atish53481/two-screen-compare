@@ -14,6 +14,8 @@
  */
 import type { ShotRect, ShotTextOptions, ShotValueType } from './screenshot-types';
 import type { OcrLine, OcrWord } from './screenshot-ocr';
+import { devToProd, prodToDev, type ShotTransform } from './screenshot-align';
+import { matchReflowed, textTokens, type Run } from './screenshot-reflow';
 
 export interface Seg {
   text: string;
@@ -63,6 +65,8 @@ export interface DataDiffInput {
   ignoreProd?: ShotRect[];
   /** True when the pixels at these boxes did not change (aligned pixel diff): differing readings are OCR noise. */
   pixelUnchanged?: (devBox: ShotRect | null, prodBox: ShotRect | null) => boolean;
+  /** DEV px -> PROD px when the screenshots could be aligned by landmarks (scroll offset, zoom). */
+  transform?: ShotTransform | null;
 }
 
 export interface DataDiffResult {
@@ -115,8 +119,8 @@ export function normText(s: string, caseSensitive = false): string {
   return caseSensitive ? t : t.toLowerCase();
 }
 
-/** Parse a localized number: "1,250.50", "1.250,50", "(1,250)", "-12". Returns null when not a number. */
-export function parseNumber(raw: string): number | null {
+/** Parse a localized number: "1,250.50", "1.250,50", "1,25,000", "(1,250)", "-12". Returns null when not a number. */
+export function parseNumber(raw: string, locale: ShotTextOptions['numberLocale'] = 'auto'): number | null {
   let s = clean(raw).replace(/\s/g, '');
   let neg = false;
   if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
@@ -124,12 +128,15 @@ export function parseNumber(raw: string): number | null {
   if (!/^\d[\d.,]*$/.test(s) || /[.,]{2}/.test(s)) return null;
   const lastDot = s.lastIndexOf('.'), lastComma = s.lastIndexOf(',');
   let n: number;
-  if (lastDot >= 0 && lastComma >= 0) {
+  if (locale === 'us') n = /^[\d,]+(\.\d*)?$/.test(s) ? Number(s.replace(/,/g, '')) : NaN;
+  else if (locale === 'eu') n = /^[\d.]+(,\d*)?$/.test(s) ? Number(s.replace(/\./g, '').replace(',', '.')) : NaN;
+  else if (lastDot >= 0 && lastComma >= 0) {
     const dec = lastDot > lastComma ? '.' : ',';
     const thou = dec === '.' ? ',' : '.';
     n = Number(s.split(thou).join('').replace(dec, '.'));
   } else if (lastComma >= 0) {
-    n = /^\d{1,3}(,\d{3})+$/.test(s) ? Number(s.replace(/,/g, '')) : Number(s.replace(',', '.'));
+    // thousands (1,250,000) or Indian grouping (1,25,000); otherwise a decimal comma
+    n = /^\d{1,3}(,\d{3})+$/.test(s) || /^\d{1,2}(,\d{2})+,\d{3}$/.test(s) ? Number(s.replace(/,/g, '')) : Number(s.replace(',', '.'));
   } else if (lastDot >= 0) {
     n = /^\d{1,3}(\.\d{3}){2,}$/.test(s) ? Number(s.replace(/\./g, '')) : Number(s);
   } else n = Number(s);
@@ -142,68 +149,137 @@ export interface ParsedValue {
   num?: number;
   unit?: string;
   iso?: string;
+  /** Seconds since midnight, when a time is visible. */
+  time?: number;
+  tz?: string;
 }
 
 function isoDate(y: number, m: number, d: number): string | undefined {
+  if (y < 100) y += 2000;
   if (m < 1 || m > 12 || d < 1 || d > 31 || y < 1900 || y > 2200) return undefined;
   return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
-export function parseValue(raw: string): ParsedValue {
+const TIME_RE = /(?:^|[T,\s]\s*)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s?([AP])\.?M\.?)?(?:\s?(Z|UTC|GMT|[A-Z]{2,4}T|[+-]\d{2}:?\d{2}))?$/i;
+
+/** Dates, times and both. `iso`/`time` stay undefined when the visible text is ambiguous (compared as text then). */
+function parseDate(s: string, order: ShotTextOptions['dateOrder']): ParsedValue | null {
+  let time: number | undefined, tz: string | undefined;
+  let rest = s;
+  const t = s.match(TIME_RE);
+  if (t) {
+    let h = +t[1];
+    if (t[4]) h = (h % 12) + (/p/i.test(t[4]) ? 12 : 0);
+    if (h > 24 || +t[2] > 59) return null;
+    time = h * 3600 + +t[2] * 60 + +(t[3] || 0);
+    tz = t[5]?.toUpperCase();
+    rest = s.slice(0, t.index).replace(/[,\s]+$/, '');
+    if (!rest) return { type: 'date', time, tz };
+  }
+  const month = (w: string) => MONTHS.indexOf(w.slice(0, 3).toLowerCase()) + 1;
+  let iso: string | undefined;
+  let m: RegExpMatchArray | null;
+  if ((m = rest.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) iso = isoDate(+m[1], +m[2], +m[3]);
+  else if ((m = rest.match(/^([A-Za-z]{3,9})\.? (\d{1,2}),? (\d{4})$/)) && month(m[1])) iso = isoDate(+m[3], month(m[1]), +m[2]);
+  else if ((m = rest.match(/^(\d{1,2})[ -]([A-Za-z]{3,9})\.?,?[ -](\d{4})$/)) && month(m[2])) iso = isoDate(+m[3], month(m[2]), +m[1]);
+  else if ((m = rest.match(/^(\d{1,2})([/.-])(\d{1,2})\2(\d{4}|\d{2})$/))) {
+    const a = +m[1], b = +m[3];
+    const use = a > 12 ? 'dmy' : b > 12 ? 'mdy' : order;
+    if (use === 'auto') return { type: 'date' }; // day/month order is ambiguous
+    iso = use === 'dmy' ? isoDate(+m[4], b, a) : isoDate(+m[4], a, b);
+  } else return null;
+  return iso ? { type: 'date', iso, time, tz } : { type: 'date' };
+}
+
+type ParseOpts = Partial<Pick<ShotTextOptions, 'dateOrder' | 'numberLocale'>>;
+
+export function parseValue(raw: string, opts: ParseOpts = {}): ParsedValue {
   const s = clean(raw);
   if (!s) return { type: 'text' };
+  const loc = opts.numberLocale || 'auto';
+  const date = parseDate(s, opts.dateOrder || 'auto');
+  if (date) return date;
+  // signed currency: "-$12.00" and "($12.00)" -> "$-12.00"
+  const signed = s
+    .replace(/^([-+])\s?([$€£₹¥]|rs\.?|[A-Za-z]{3})\s?(?=\d)/i, '$2$1')
+    .replace(/^\(([$€£₹¥]|rs\.?|[A-Za-z]{3})\s?(\d[\d.,]*)\)$/i, '$1-$2');
   // currency: symbol/code before or after the amount
-  let m = s.match(/^([$€£₹¥]|rs\.?|[A-Z]{3})\s?([-+(]?[\d][\d.,]*\)?)$/i) || null;
+  let m = signed.match(/^([$€£₹¥]|rs\.?|[A-Z]{3})\s?([-+(]?[\d][\d.,]*\)?)$/i) || null;
   if (m && (CURRENCY[m[1].toLowerCase()] || CURRENCY[m[1]] || CODES.includes(m[1].toUpperCase()))) {
-    const n = parseNumber(m[2]);
+    const n = parseNumber(m[2], loc);
     if (n !== null) return { type: 'currency', num: n, unit: CURRENCY[m[1]] || CURRENCY[m[1].toLowerCase()] || m[1].toUpperCase() };
   }
   m = s.match(/^([-+(]?[\d][\d.,]*\)?)\s?([$€£₹¥]|[A-Z]{3})$/i);
   if (m && (CURRENCY[m[2]] || CODES.includes(m[2].toUpperCase()))) {
-    const n = parseNumber(m[1]);
+    const n = parseNumber(m[1], loc);
     if (n !== null) return { type: 'currency', num: n, unit: CURRENCY[m[2]] || m[2].toUpperCase() };
   }
   m = s.match(/^([-+]?[\d][\d.,]*)\s?%$/);
   if (m) {
-    const n = parseNumber(m[1]);
+    const n = parseNumber(m[1], loc);
     if (n !== null) return { type: 'percent', num: n };
   }
-  const n = parseNumber(s);
+  if (/^0\d+$/.test(s)) return { type: 'identifier' }; // leading zeros are meaningful: never a number
+  const n = parseNumber(s, loc);
   if (n !== null) return { type: 'number', num: n };
-  // dates
-  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$/);
-  if (m) return { type: 'date', iso: isoDate(+m[1], +m[2], +m[3]) };
-  m = s.match(/^([A-Za-z]{3,9})\.? (\d{1,2}),? (\d{4})$/);
-  if (m && MONTHS.includes(m[1].slice(0, 3).toLowerCase())) return { type: 'date', iso: isoDate(+m[3], MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1, +m[2]) };
-  m = s.match(/^(\d{1,2}) ([A-Za-z]{3,9})\.?,? (\d{4})$/);
-  if (m && MONTHS.includes(m[2].slice(0, 3).toLowerCase())) return { type: 'date', iso: isoDate(+m[3], MONTHS.indexOf(m[2].slice(0, 3).toLowerCase()) + 1, +m[1]) };
-  if (/^\d{1,2}[/.]\d{1,2}[/.]\d{2,4}$/.test(s)) return { type: 'date' }; // day/month order is ambiguous: text compare
-  if (/^\d{1,2}:\d{2}(:\d{2})?(\s?[AP]M)?$/i.test(s)) return { type: 'date' };
   // identifiers: INV-101, #12345, AB12CD, user_42
-  if (/^#\d+$/.test(s) || (/^[A-Za-z][\w-]*\d[\w-]*$/.test(s) && /[A-Za-z]/.test(s) && /\d/.test(s) && !s.includes(' ')))
-    return { type: 'identifier' };
+  if (/^#\d+$/.test(s) || /^[A-Za-z][\w-]*\d[\w-]*$/.test(s)) return { type: 'identifier' };
   return { type: 'text' };
 }
 
 const NUMERIC: ShotValueType[] = ['number', 'currency', 'percent'];
+const ID_FIELD_RE = /\b(ids?|uuid|guid|sku|ref|reference)\b|\b(order|invoice|transaction|account|ticket|tracking|customer|case|policy|po)\s*(no\b|number|num\b|#)/i;
+const isIdField = (field?: string | null) => !!field && ID_FIELD_RE.test(field);
 
-export function valuesEqual(a: string, b: string, opts: ShotTextOptions): boolean {
+function identifiersEqual(a: string, b: string, opts: ShotTextOptions): boolean {
+  // whitespace inside an ID is OCR spacing noise; everything else must match
+  const n = (s: string) => clean(s).replace(/[.,;:]+$/, '').replace(/\s/g, '');
+  return opts.identifierMatching === 'normalized' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
+}
+
+/** Minutes from UTC for zones that state their offset; null for named zones (EST...), which are compared by name. */
+function tzOffset(tz: string): number | null {
+  if (['Z', 'UTC', 'GMT'].includes(tz)) return 0;
+  const m = tz.match(/^([+-])(\d{2}):?(\d{2})$/);
+  return m ? (m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +m[3]) : null;
+}
+
+function datesEqual(a: ParsedValue, b: ParsedValue): boolean {
+  if (!!a.iso !== !!b.iso || (a.time === undefined) !== (b.time === undefined) || !!a.tz !== !!b.tz) return false;
+  if (a.tz && b.tz && a.tz !== b.tz) {
+    const oa = tzOffset(a.tz), ob = tzOffset(b.tz);
+    if (oa === null || ob === null) return false;
+    const instant = (p: ParsedValue, o: number) => (p.iso ? Date.parse(`${p.iso}T00:00:00Z`) / 1000 : 0) + (p.time || 0) - o * 60;
+    return instant(a, oa) === instant(b, ob);
+  }
+  return a.iso === b.iso && a.time === b.time;
+}
+
+/** `field`: the visible label/column, so numeric IDs ("Order ID") are compared as IDs, not numbers. */
+export function valuesEqual(a: string, b: string, opts: ShotTextOptions, field?: string | null): boolean {
   if (opts.matching === 'strict') {
     const ca = clean(a), cb = clean(b);
     return opts.caseSensitive ? ca === cb : ca.toLowerCase() === cb.toLowerCase();
   }
-  const pa = parseValue(a), pb = parseValue(b);
+  const pa = parseValue(a, opts), pb = parseValue(b, opts);
+  const idLike = (p: ParsedValue) => p.type === 'number' || p.type === 'identifier';
+  if (pa.type === 'identifier' || pb.type === 'identifier' || (isIdField(field) && (idLike(pa) || idLike(pb)))) return identifiersEqual(a, b, opts);
   if (NUMERIC.includes(pa.type) && NUMERIC.includes(pb.type)) {
     if ((pa.type === 'percent') !== (pb.type === 'percent')) return false;
     if (pa.unit && pb.unit && pa.unit !== pb.unit) return false;
     if ((pa.type === 'currency') !== (pb.type === 'currency') && (pa.unit || pb.unit)) return false;
     return Math.abs((pa.num as number) - (pb.num as number)) <= Math.max(0, opts.numericTolerance) + 1e-9;
   }
-  if (pa.type === 'date' && pb.type === 'date' && pa.iso && pb.iso) return pa.iso === pb.iso;
+  const known = (p: ParsedValue) => p.type === 'date' && (p.iso !== undefined || p.time !== undefined);
+  if (known(pa) && known(pb)) return datesEqual(pa, pb);
   const na = normText(a, opts.caseSensitive), nb = normText(b, opts.caseSensitive);
   if (na === nb) return true;
   // OCR word-spacing noise ("AddUser" / "Add User") is not a visible data difference; numbers never get here
-  return na.replace(/\s/g, '') === nb.replace(/\s/g, '');
+  if (na.replace(/\s/g, '') === nb.replace(/\s/g, '')) return true;
+  // look-alike letters (UI/Ul) and edge punctuation depend on the font, not on the data; signs and symbols count
+  if (/[-+$€£₹¥%#]/.test(a + b)) return false;
+  const ta = textTokens(a, opts.caseSensitive);
+  return ta.length > 0 && ta.join(' ') === textTokens(b, opts.caseSensitive).join(' ');
 }
 
 // ---------------------------------------------------------------- rows and segments
@@ -313,6 +389,7 @@ function ruleMatches(rule: string, s: string | null): boolean {
 
 function typeOf(seg: Seg, row: Row): ShotValueType {
   const t = parseValue(seg.value).type;
+  if (t === 'number' && isIdField(seg.label || seg.field)) return 'identifier';
   if (t !== 'text') return t;
   const short = seg.value.length <= 24 && seg.value.split(' ').length <= 3 && !hasDigit(seg.value);
   const isValue = !!seg.label || (!!seg.field && seg.field !== seg.text) || (row.segs.length > 1 && row.segs[0] !== seg);
@@ -384,6 +461,49 @@ export function diffData(input: DataDiffInput): DataDiffResult {
   let noiseSuppressed = 0;
   const key = (s: Seg) => normText(s.text, opts.caseSensitive);
 
+  // --- text whose line breaks moved (font, width, spacing): compared as whole paragraphs, not line by line
+  if (opts.matching !== 'strict') {
+    const reflow = matchReflowed(devRows, prodRows, opts.caseSensitive);
+    const gone = new Set<Seg>();
+    const boxOf = (r: Run) => union(r.segs.map((x) => x.bbox));
+    const textOf = (r: Run) => r.segs.map((x) => x.text).join(' ');
+    /** The words behind the comparable tokens of a run. */
+    const wordsOf = (r: Run) => r.segs.flatMap((x) => x.words.flatMap((w) => textTokens(w.text, opts.caseSensitive).map(() => w)));
+    for (const [a, b] of reflow.same) {
+      matched++;
+      [...a.segs, ...b.segs].forEach((x) => gone.add(x));
+    }
+    for (const c of reflow.changed) {
+      [...c.dev.segs, ...c.prod.segs].forEach((x) => gone.add(x));
+      const cd = c.devChanged.map((i) => wordsOf(c.dev)[i]), cp = c.prodChanged.map((i) => wordsOf(c.prod)[i]);
+      const all = [...cd, ...cp];
+      const conf = Math.min(...all.map((w) => w.conf)) / 100;
+      const low = conf * 100 < opts.minConfidence || anyUnreadable;
+      const say = (ws: OcrWord[]) => (ws.length ? `“${ws.map((w) => w.text).join(' ')}”` : '(nothing)');
+      items.push({
+        kind: low ? 'uncertain' : 'mismatch',
+        valueType: all.map((w) => parseValue(w.text, opts).type).find((t) => t !== 'text') || 'text',
+        field: null,
+        section: null,
+        devValue: textOf(c.dev),
+        prodValue: textOf(c.prod),
+        devBox: boxOf(c.dev),
+        prodBox: boxOf(c.prod),
+        confidence: conf,
+        record: false,
+        explanation: `${low ? 'The same paragraph reads differently, but not clearly enough to be sure.' : 'The same paragraph has different words.'} Different words: DEV ${say(cd)}, PROD ${say(cp)}. Line breaks were ignored.`,
+      });
+    }
+    for (const rows of [devRows, prodRows]) {
+      for (const r of rows) {
+        const kept = r.segs.filter((x) => !gone.has(x));
+        if (kept.length && kept.length < r.segs.length) r.bbox = union(kept.map((x) => x.bbox));
+        r.segs = kept;
+      }
+      for (let i = rows.length - 1; i >= 0; i--) if (!rows[i].segs.length) rows.splice(i, 1);
+    }
+  }
+
   // --- row matching by content
   const sim = (a: Row, b: Row) => {
     const bag = new Map<string, number>();
@@ -409,6 +529,7 @@ export function diffData(input: DataDiffInput): DataDiffResult {
     })
   );
   cand.sort((x, y) => y.s - x.s || x.dy - y.dy);
+  const weak = new Set<number>(); // DEV rows paired by position only
   const mD = new Array<number>(devRows.length).fill(-1), mP = new Array<number>(prodRows.length).fill(-1);
   for (const c of cand) if (mD[c.i] < 0 && mP[c.j] < 0) { mD[c.i] = c.j; mP[c.j] = c.i; }
 
@@ -425,7 +546,7 @@ export function diffData(input: DataDiffInput): DataDiffResult {
       let k = 0;
       for (let d = i; d < e && k < gapProd.length; d++) {
         const j = gapProd[k];
-        if (Math.abs(devRows[d].segs.length - prodRows[j].segs.length) <= 1) { mD[d] = j; mP[j] = d; k++; }
+        if (Math.abs(devRows[d].segs.length - prodRows[j].segs.length) <= 1) { mD[d] = j; mP[j] = d; weak.add(d); k++; }
       }
     }
     i = e;
@@ -435,6 +556,16 @@ export function diffData(input: DataDiffInput): DataDiffResult {
     [r.key && normText(r.key) !== normText(s.value) ? `Row “${r.key}”` : null, s.field ? `“${s.field}”` : null].filter(Boolean).join(' / ') || null;
   const confOf = (...ss: Seg[]) => Math.min(...ss.map((s) => s.conf)) / 100;
 
+  /** Text left over on each side; reconciled below (moved, or split into other rows) before anything is reported. */
+  interface Left {
+    segs: Seg[];
+    row: Row;
+    record: boolean;
+    /** Where the rest of its record sits on the other side (the partner must be next to it). */
+    anchor: ShotRect | null;
+    pair: { a: Seg; b: Seg } | null;
+  }
+  const left = { dev: [] as Left[], prod: [] as Left[] };
   const single = (s: Seg, r: Row, side: 'dev' | 'prod', record: boolean) => {
     const box = record ? r.bbox : s.bbox;
     if (side === 'dev' ? noise(box, null) : noise(null, box)) { noiseSuppressed++; return; }
@@ -444,10 +575,15 @@ export function diffData(input: DataDiffInput): DataDiffResult {
     const from = side === 'dev' ? input.dev : input.prod, other = side === 'dev' ? input.prod : input.dev;
     const otherUnreadable = side === 'dev' ? quality.prodUnreadable : quality.devUnreadable;
     const sx = other.width / Math.max(1, from.width), sy = other.height / Math.max(1, from.height);
-    const m = { x: box.x * sx - 6, y: box.y * sy - 6, width: box.width * sx + 12, height: box.height * sy + 12 };
+    const T = input.transform;
+    const there = T ? (side === 'dev' ? devToProd(box, T) : prodToDev(box, T)) : { x: box.x * sx, y: box.y * sy, width: box.width * sx, height: box.height * sy };
+    const m = { x: there.x - 6, y: there.y - 6, width: there.width + 12, height: there.height + 12 };
+    // scrolled captures: the item's place is not inside the other screenshot at all (only when nearly all landmarks agree)
+    const outOfFrame =
+      !!T && T.inliers >= T.total * 0.9 && (there.x < -2 || there.y < -2 || there.x + there.width > other.width + 2 || there.y + there.height > other.height + 2);
     const garbledThere = other.lines.some((l) => l.words.some((w) => w.conf < opts.minConfidence && inside(m, w.bbox.x + w.bbox.width / 2, w.bbox.y + w.bbox.height / 2)));
     const lowSelf = conf * 100 < opts.minConfidence;
-    const low = lowSelf || otherUnreadable || garbledThere;
+    const low = outOfFrame || lowSelf || otherUnreadable || garbledThere;
     // a tiny, barely legible fragment seen on one side only says nothing either way: count it, don't report it
     if (!record && conf < 0.4 && text.replace(/\s/g, '').length <= 6) { lowConfFragments++; return; }
     const what = record ? `record${r.key ? ` “${r.key}”` : ''}` : `${TYPE_LABEL[typeOf(s, r)]}${s.field ? ` “${s.field}”` : ''}`;
@@ -462,7 +598,9 @@ export function diffData(input: DataDiffInput): DataDiffResult {
       prodBox: side === 'prod' ? box : null,
       confidence: conf,
       record,
-      explanation: lowSelf
+      explanation: outOfFrame
+        ? `“${text}” is visible in ${side === 'dev' ? 'DEV' : 'PROD'}, but its position is outside the area captured in the ${side === 'dev' ? 'PROD' : 'DEV'} screenshot (different scroll position), so it could not be compared.`
+        : lowSelf
         ? `Text read only in ${side === 'dev' ? 'DEV' : 'PROD'} with low OCR confidence (${Math.round(conf * 100)}%): it may be unreadable on the other side rather than absent.`
         : low
           ? `Read in ${side === 'dev' ? 'DEV' : 'PROD'} (“${text}”), but the ${side === 'dev' ? 'PROD' : 'DEV'} screenshot is unreadable at this position (low OCR confidence), so absence cannot be confirmed.`
@@ -478,7 +616,8 @@ export function diffData(input: DataDiffInput): DataDiffResult {
     if (j < 0) return;
     const pr = prodRows[j];
     const A = dr.segs, B = pr.segs;
-    const eq = (a: Seg, b: Seg) => valuesEqual(a.text, b.text, opts) || (!!a.label && a.label === b.label && valuesEqual(a.value, b.value, opts));
+    const eq = (a: Seg, b: Seg) =>
+      a.label && b.label && normText(a.label) === normText(b.label) ? valuesEqual(a.value, b.value, opts, a.label) : valuesEqual(a.text, b.text, opts, a.field || b.field);
     // LCS
     const L = Array.from({ length: A.length + 1 }, () => new Array<number>(B.length + 1).fill(0));
     for (let x = A.length - 1; x >= 0; x--)
@@ -498,7 +637,17 @@ export function diffData(input: DataDiffInput): DataDiffResult {
       const pairs: Array<[Seg, Seg]> = [];
       const leftA: Seg[] = [];
       const cx = (s: Seg, side: DataSide) => (s.bbox.x + s.bbox.width / 2) / Math.max(1, side.width);
-      if (as.length === bs.length) {
+      // the same words cut into different cells (letter/word spacing): nothing differs
+      if (as.length && bs.length && as.length !== bs.length && opts.matching !== 'strict') {
+        const tok = (ss: Seg[]) => ss.flatMap((x) => textTokens(x.text, opts.caseSensitive)).join(' ');
+        if (tok(as) && tok(as) === tok(bs)) { matched += as.length; continue; }
+      }
+      const fieldsOf = (ss: Seg[]) => ss.map((x) => (x.field ? normText(x.field) : ''));
+      const fa = fieldsOf(as), fb = fieldsOf(bs);
+      const byField = as.length > 1 && as.length === bs.length && !fa.includes('') && new Set(fa).size === fa.length && [...fa].sort().join('|') === [...fb].sort().join('|');
+      if (byField) {
+        as.forEach((a, n) => { const b = bs[fb.indexOf(fa[n])]; usedB.add(b); pairs.push([a, b]); });
+      } else if (as.length === bs.length) {
         // same number of differing cells between two equal anchors: same columns, pair in order
         as.forEach((a, n) => { usedB.add(bs[n]); pairs.push([a, bs[n]]); });
       } else {
@@ -513,45 +662,115 @@ export function diffData(input: DataDiffInput): DataDiffResult {
         }
       }
       for (const [a, b] of pairs) {
-        if (noise(a.bbox, b.bbox)) { noiseSuppressed++; matched++; continue; }
-        const sameLabel = !!a.label && !!b.label && normText(a.label) === normText(b.label);
-        const dv = sameLabel ? a.value : a.text, pv = sameLabel ? b.value : b.text;
-        const conf = confOf(a, b);
-        const tP = typeOf(b, pr), tD = typeOf(a, dr);
-        const vt = tP !== 'text' ? tP : tD;
-        // a number/amount/date/ID on one side read as letters without digits on the other is far more often an
-        // unreadable value than a real change: never claim it as a mismatch
-        const typeClash = STRONG.includes(tP) !== STRONG.includes(tD) && (!hasDigit(dv) || !hasDigit(pv));
-        const lowConf = conf * 100 < opts.minConfidence;
-        const low = lowConf || anyUnreadable || typeClash;
-        const field = a.field || b.field || (sameLabel ? a.label : null);
-        items.push({
-          kind: low ? 'uncertain' : 'mismatch',
-          valueType: vt,
-          field,
-          section: section(b, pr) || section(a, dr),
-          devValue: dv,
-          prodValue: pv,
-          devBox: a.bbox,
-          prodBox: b.bbox,
-          confidence: conf,
-          record: false,
-          explanation: lowConf
-            ? `Low OCR confidence (${Math.round(conf * 100)}%): DEV reads “${dv}”, PROD reads “${pv}”. Verify visually before treating it as a mismatch.`
-            : typeClash
-              ? `${STRONG.includes(tP) ? `PROD shows a ${TYPE_LABEL[tP]} (“${pv}”) but DEV reads “${dv}”` : `DEV shows a ${TYPE_LABEL[tD]} (“${dv}”) but PROD reads “${pv}”`}, which does not look like one: probably unreadable or a different format. Verify visually.`
-            : low
-              ? `DEV reads “${dv}”, PROD reads “${pv}”, but one screenshot is largely unreadable, so this is not claimed as a mismatch. Verify visually.`
-            : `Visible ${TYPE_LABEL[vt]}${field ? ` for “${field}”` : ''} differs: PROD shows “${pv}”, DEV shows “${dv}”.`,
-        });
+        if (valuesEqual(a.text, b.text, opts, a.field || b.field)) { matched++; continue; } // same column, other order
+        if (weak.has(i)) {
+          // only position suggests this pair: each text may really belong elsewhere on the other screen
+          const pair = { a, b };
+          left.dev.push({ segs: [a], row: dr, record: false, anchor: null, pair });
+          left.prod.push({ segs: [b], row: pr, record: false, anchor: null, pair });
+        } else emitPair(a, b, dr, pr);
       }
-      for (const a of leftA) single(a, dr, 'dev', false);
-      for (const b of bs) if (!usedB.has(b)) single(b, pr, 'prod', false);
+      for (const a of leftA) left.dev.push({ segs: [a], row: dr, record: false, anchor: weak.has(i) ? null : pr.bbox, pair: null });
+      for (const b of bs) if (!usedB.has(b)) left.prod.push({ segs: [b], row: pr, record: false, anchor: weak.has(i) ? null : dr.bbox, pair: null });
     }
   });
 
-  devRows.forEach((r, i) => { if (mD[i] < 0) single(r.segs[0], r, 'dev', r.segs.length > 1); });
-  prodRows.forEach((r, j) => { if (mP[j] < 0) single(r.segs[0], r, 'prod', r.segs.length > 1); });
+  function emitPair(a: Seg, b: Seg, dr: Row, pr: Row) {
+    if (noise(a.bbox, b.bbox)) { noiseSuppressed++; matched++; return; }
+    const sameLabel = !!a.label && !!b.label && normText(a.label) === normText(b.label);
+    const dv = sameLabel ? a.value : a.text, pv = sameLabel ? b.value : b.text;
+    const conf = confOf(a, b);
+    const tP = typeOf(b, pr), tD = typeOf(a, dr);
+    const vt = tP !== 'text' ? tP : tD;
+    // a number/amount/date/ID on one side read as letters without digits on the other is far more often an
+    // unreadable value than a real change: never claim it as a mismatch
+    const typeClash = STRONG.includes(tP) !== STRONG.includes(tD) && (!hasDigit(dv) || !hasDigit(pv));
+    const lowConf = conf * 100 < opts.minConfidence;
+    const low = lowConf || anyUnreadable || typeClash;
+    const field = a.field || b.field || (sameLabel ? a.label : null);
+    items.push({
+      kind: low ? 'uncertain' : 'mismatch',
+      valueType: vt,
+      field,
+      section: section(b, pr) || section(a, dr),
+      devValue: dv,
+      prodValue: pv,
+      devBox: a.bbox,
+      prodBox: b.bbox,
+      confidence: conf,
+      record: false,
+      explanation: lowConf
+        ? `Low OCR confidence (${Math.round(conf * 100)}%): DEV reads “${dv}”, PROD reads “${pv}”. Verify visually before treating it as a mismatch.`
+        : typeClash
+          ? `${STRONG.includes(tP) ? `PROD shows a ${TYPE_LABEL[tP]} (“${pv}”) but DEV reads “${dv}”` : `DEV shows a ${TYPE_LABEL[tD]} (“${dv}”) but PROD reads “${pv}”`}, which does not look like one: probably unreadable or a different format. Verify visually.`
+        : low
+          ? `DEV reads “${dv}”, PROD reads “${pv}”, but one screenshot is largely unreadable, so this is not claimed as a mismatch. Verify visually.`
+        : `Visible ${TYPE_LABEL[vt]}${field ? ` for “${field}”` : ''} differs: PROD shows “${pv}”, DEV shows “${dv}”.`,
+    });
+  }
+
+  devRows.forEach((r, i) => { if (mD[i] < 0) left.dev.push({ segs: r.segs, row: r, record: r.segs.length > 1, anchor: null, pair: null }); });
+  prodRows.forEach((r, j) => { if (mP[j] < 0) left.prod.push({ segs: r.segs, row: r, record: r.segs.length > 1, anchor: null, pair: null }); });
+
+  // --- leftovers that are the same text at another place, or cut into other rows, are layout, not data. An entry is
+  //     explained only when ALL its cells find an equal partner whose own entry is explained too, so a deleted record
+  //     next to an added one, or values swapped between records, are still reported.
+  {
+    type Cell = { s: Seg; e: Left };
+    const cells = (es: Left[]): Cell[] => es.flatMap((e) => e.segs.map((s) => ({ s, e })));
+    const cd = cells(left.dev), cp = cells(left.prod);
+    const cy = (b: ShotRect) => b.y + b.height / 2;
+    const near = (b: ShotRect, ref: ShotRect) => Math.abs(cy(b) - cy(ref)) <= 1.2 * Math.max(10, b.height);
+    const links: Array<{ d: Cell; p: Cell; dist: number }> = [];
+    for (const d of cd)
+      for (const p of cp) {
+        if (!valuesEqual(d.s.text, p.s.text, opts, d.s.field || p.s.field)) continue;
+        const t = parseValue(d.s.value, opts).type;
+        // the same number under another label is a different fact
+        if (STRONG.includes(t) && t !== 'identifier' && d.s.field && p.s.field && normText(d.s.field) !== normText(p.s.field)) continue;
+        if (d.e.anchor && !near(p.s.bbox, d.e.anchor)) continue;
+        if (p.e.anchor && !near(d.s.bbox, p.e.anchor)) continue;
+        const dist =
+          Math.abs(cy(d.s.bbox) / Math.max(1, input.dev.height) - cy(p.s.bbox) / Math.max(1, input.prod.height)) +
+          Math.abs(d.s.bbox.x / Math.max(1, input.dev.width) - p.s.bbox.x / Math.max(1, input.prod.width));
+        links.push({ d, p, dist });
+      }
+    links.sort((x, y) => x.dist - y.dist);
+    const toP = new Map<Cell, Cell>(), toD = new Map<Cell, Cell>();
+    for (const l of links) if (!toP.has(l.d) && !toD.has(l.p)) { toP.set(l.d, l.p); toD.set(l.p, l.d); }
+    const unlink = (list: Cell[], map: Map<Cell, Cell>, back: Map<Cell, Cell>): boolean => {
+      let any = false;
+      for (const e of new Set(list.map((c) => c.e))) {
+        const mine = list.filter((c) => c.e === e);
+        const linked = mine.filter((c) => map.has(c));
+        if (!linked.length) continue;
+        let ok = linked.length === mine.length;
+        // cells of one identified record must still sit on one line on the other side
+        const id = mine.find((c) => parseValue(c.s.value, opts).type === 'identifier');
+        if (ok && id && mine.length > 1) ok = mine.every((c) => near(map.get(c)!.s.bbox, map.get(id)!.s.bbox));
+        if (ok) continue;
+        for (const c of linked) { back.delete(map.get(c)!); map.delete(c); }
+        any = true;
+      }
+      return any;
+    };
+    for (let again = true; again; ) {
+      const a = unlink(cd, toP, toD), b = unlink(cp, toD, toP);
+      again = a || b;
+    }
+    matched += toP.size;
+    const openD = left.dev.filter((e) => !cd.some((c) => c.e === e && toP.has(c)));
+    const openP = left.prod.filter((e) => !cp.some((c) => c.e === e && toD.has(c)));
+    const done = new Set<Left>();
+    for (const e of openD) {
+      const twin = e.pair && openP.find((x) => x.pair === e.pair);
+      if (!twin) continue;
+      done.add(e).add(twin);
+      emitPair(e.pair!.a, e.pair!.b, e.row, twin.row);
+    }
+    for (const e of openD) if (!done.has(e)) single(e.segs[0], e.row, 'dev', e.record);
+    for (const e of openP) if (!done.has(e)) single(e.segs[0], e.row, 'prod', e.record);
+  }
 
   return {
     items,

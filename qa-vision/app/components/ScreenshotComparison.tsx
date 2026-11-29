@@ -6,15 +6,16 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle, AlertTriangle, CheckCircle2, Eye, EyeOff, FileJson, FileText, ImageIcon, Lock, Maximize2,
-  MousePointerSquareDashed, Printer, RefreshCw, RotateCcw, ShieldAlert, Trash2, Upload, X, ZoomIn, ZoomOut,
+  AlertCircle, AlertTriangle, CheckCircle2, Crop, Eye, EyeOff, FileJson, FileText, ImageIcon, Lock, Maximize2,
+  MousePointerSquareDashed, Pencil, Printer, RefreshCw, RotateCcw, ShieldAlert, Trash2, Undo2, Upload, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import type {
   ScreenshotComparisonResult, ScreenshotFinding, ShotAlignment, ShotBBox, ShotCategory, ShotFindingStatus, ShotIgnoreRegion,
-  ShotReviewStatus, ShotScope, ShotSensitivity, ShotSeverity,
+  ShotRect, ShotReviewStatus, ShotScope, ShotSensitivity, ShotSeverity,
 } from './types';
 // dependency-free constants (no sharp/pngjs): safe in the client bundle
-import { DEFAULT_SHOT_SCOPE, DEFAULT_TEXT_OPTIONS, SHOT_SCOPES, SHOT_SCOPE_INFO } from '@/lib/engine/screenshot-types';
+import { DEFAULT_LAYOUT_OPTIONS, DEFAULT_SHOT_SCOPE, DEFAULT_TEXT_OPTIONS, SHOT_SCOPES, SHOT_SCOPE_INFO } from '@/lib/engine/screenshot-types';
+import { applyReadingEdit, summarizeFindings, type ReadingEdit } from '@/lib/engine/screenshot-edit';
 
 type Side = 'dev' | 'prod';
 type ViewMode = 'side' | 'overlay' | 'slider' | 'diff';
@@ -27,7 +28,12 @@ interface ImageState {
   height: number;
   name: string;
   size: number;
+  /** The uncropped upload, when this image is a crop of it. */
+  original?: File;
 }
+
+/** What dragging on a preview does. */
+type DrawMode = 'ignore' | 'crop-dev' | 'crop-prod' | null;
 
 interface AiInfo {
   configured: boolean;
@@ -101,13 +107,21 @@ function loadImg(src: string): Promise<HTMLImageElement> {
   });
 }
 
+/** Black out recognized secrets/personal data on an exported image. */
+function maskRects(g: CanvasRenderingContext2D, rects: ShotRect[], ox = 0, oy = 0) {
+  g.fillStyle = '#000';
+  for (const r of rects) g.fillRect(ox + r.x - 2, oy + r.y - 2, r.width + 4, r.height + 4);
+}
+
 /** Re-encode through a canvas: drops EXIF/GPS and other metadata before an image goes into an export. */
-async function cleanDataUrl(src: string): Promise<string> {
+async function cleanDataUrl(src: string, masks: ShotRect[]): Promise<string> {
   const img = await loadImg(src);
   const c = document.createElement('canvas');
   c.width = img.naturalWidth;
   c.height = img.naturalHeight;
-  c.getContext('2d')!.drawImage(img, 0, 0);
+  const g = c.getContext('2d')!;
+  g.drawImage(img, 0, 0);
+  maskRects(g, masks);
   return c.toDataURL('image/png');
 }
 
@@ -115,8 +129,8 @@ async function cleanDataUrl(src: string): Promise<string> {
 function canvasBox(f: ScreenshotFinding, r: ScreenshotComparisonResult): ShotBBox | null {
   if (f.devBbox) return f.devBbox;
   if (!f.prodBbox) return null;
-  const { prodScaleX: sx, prodScaleY: sy } = r.alignment;
-  return { ...f.prodBbox, x: f.prodBbox.x / sx, y: f.prodBbox.y / sy, width: f.prodBbox.width / sx, height: f.prodBbox.height / sy, sourceWidth: r.canvas.width, sourceHeight: r.canvas.height };
+  const { prodScaleX: sx, prodScaleY: sy, prodOffsetX: ox, prodOffsetY: oy } = r.alignment;
+  return { ...f.prodBbox, x: (f.prodBbox.x - ox) / sx, y: (f.prodBbox.y - oy) / sy, width: f.prodBbox.width / sx, height: f.prodBbox.height / sy, sourceWidth: r.canvas.width, sourceHeight: r.canvas.height };
 }
 
 // ------------------------------------------------------------------ annotation overlay
@@ -232,6 +246,9 @@ function ZoomPane({
 
 // ------------------------------------------------------------------ main component
 
+/** Pixel figures belong to the visual scopes: a Data & Text comparison never shows them. */
+const showsPixels = (r: ScreenshotComparisonResult) => r.pixelAnalysis && r.scope.some((s) => s !== 'data_text');
+
 const ScreenshotComparison: React.FC = () => {
   const [images, setImages] = useState<Record<Side, ImageState | null>>({ dev: null, prod: null });
   const [activePanel, setActivePanel] = useState<Side>('dev');
@@ -243,7 +260,7 @@ const ScreenshotComparison: React.FC = () => {
   const [sensitivity, setSensitivity] = useState<ShotSensitivity>('normal');
   const [alignment, setAlignment] = useState<ShotAlignment>('none');
   const [ignoreRegions, setIgnoreRegions] = useState<ShotIgnoreRegion[]>([]);
-  const [drawMode, setDrawMode] = useState(false);
+  const [drawMode, setDrawMode] = useState<DrawMode>(null);
   const [draft, setDraft] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [aiInfo, setAiInfo] = useState<AiInfo | null>(null);
   const [ocrInfo, setOcrInfo] = useState<OcrInfo | null>(null);
@@ -255,6 +272,15 @@ const ScreenshotComparison: React.FC = () => {
   const [numericTolerance, setNumericTolerance] = useState(DEFAULT_TEXT_OPTIONS.numericTolerance);
   const [ocrMinConf, setOcrMinConf] = useState(DEFAULT_TEXT_OPTIONS.minConfidence);
   const [ignoreFieldsText, setIgnoreFieldsText] = useState('');
+  const [dateOrder, setDateOrder] = useState(DEFAULT_TEXT_OPTIONS.dateOrder);
+  const [numberLocale, setNumberLocale] = useState(DEFAULT_TEXT_OPTIONS.numberLocale);
+  const [identifierMatching, setIdentifierMatching] = useState(DEFAULT_TEXT_OPTIONS.identifierMatching);
+  const [minShiftPx, setMinShiftPx] = useState(DEFAULT_LAYOUT_OPTIONS.minShiftPx);
+  const [minShiftPercent, setMinShiftPercent] = useState(DEFAULT_LAYOUT_OPTIONS.minShiftPercent);
+  const [redactPii, setRedactPii] = useState(false);
+  // reviewer corrections of OCR readings, per finding
+  const [edits, setEdits] = useState<Record<string, ReadingEdit>>({});
+  const [editing, setEditing] = useState<{ id: string; dev: string; prod: string } | null>(null);
   const [statusFilter, setStatusFilter] = useState<'' | 'confirmed' | 'uncertain'>('');
   const [isComparing, setIsComparing] = useState(false);
   const [progress, setProgress] = useState('');
@@ -279,6 +305,8 @@ const ScreenshotComparison: React.FC = () => {
   const inputRefs = { dev: devInput, prod: prodInput };
   const listRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const devPreviewImg = useRef<HTMLImageElement>(null);
+  const prodPreviewImg = useRef<HTMLImageElement>(null);
+  const previewRefs = { dev: devPreviewImg, prod: prodPreviewImg };
   const imagesRef = useRef(images);
   useEffect(() => { imagesRef.current = images; }, [images]);
 
@@ -305,7 +333,7 @@ const ScreenshotComparison: React.FC = () => {
 
   // ---------------------------------------------------------------- input
 
-  const loadImage = useCallback(async (file: File, side: Side) => {
+  const loadImage = useCallback(async (file: File, side: Side, original?: File) => {
     setError('');
     if (file.type && !ACCEPT.includes(file.type)) {
       setError(`Invalid image for ${side.toUpperCase()}: "${file.name || 'pasted item'}" is ${file.type}. Use PNG, JPG or WebP.`);
@@ -335,6 +363,7 @@ const ScreenshotComparison: React.FC = () => {
             height: img.naturalHeight,
             name: file.name || `pasted-${side}.png`,
             size: file.size,
+            original,
           },
         };
       });
@@ -354,7 +383,8 @@ const ScreenshotComparison: React.FC = () => {
     });
     setResult(null);
     setSelectedId(null);
-    if (side === 'dev') { setIgnoreRegions([]); setDrawMode(false); }
+    setDrawMode(null);
+    if (side === 'dev') setIgnoreRegions([]);
   };
 
   useEffect(() => {
@@ -377,10 +407,11 @@ const ScreenshotComparison: React.FC = () => {
     return () => document.removeEventListener('paste', onPaste);
   }, [activePanel, loadImage]);
 
-  // ---------------------------------------------------------------- ignore-region drawing (DEV preview)
+  // ---------------------------------------------------------------- drawing on previews: ignore regions (DEV), crop (either)
 
-  const toSource = (e: React.PointerEvent) => {
-    const img = devPreviewImg.current!;
+  const drawSide: Side | null = drawMode === 'crop-prod' ? 'prod' : drawMode ? 'dev' : null;
+  const toSource = (e: React.PointerEvent, side: Side) => {
+    const img = previewRefs[side].current!;
     const r = img.getBoundingClientRect();
     return {
       x: Math.max(0, Math.min(img.naturalWidth, ((e.clientX - r.left) / r.width) * img.naturalWidth)),
@@ -392,10 +423,45 @@ const ScreenshotComparison: React.FC = () => {
     const x = Math.round(Math.min(draft.x0, draft.x1)), y = Math.round(Math.min(draft.y0, draft.y1));
     const w = Math.round(Math.abs(draft.x1 - draft.x0)), h = Math.round(Math.abs(draft.y1 - draft.y0));
     setDraft(null);
+    if (drawMode === 'crop-dev' || drawMode === 'crop-prod') {
+      if (w >= 20 && h >= 20) void applyCrop(drawMode === 'crop-dev' ? 'dev' : 'prod', { x, y, width: w, height: h });
+      return;
+    }
     if (w >= 3 && h >= 3) {
       setIgnoreRegions((prev) => [...prev, { label: `Ignore ${prev.length + 1}`, x, y, width: w, height: h }]);
       setResult(null);
     }
+  };
+
+  /** Compare only part of an upload. The uploaded file itself is kept and can be restored. */
+  const applyCrop = async (side: Side, r: ShotRect) => {
+    const img = images[side];
+    if (!img) return;
+    const c = document.createElement('canvas');
+    c.width = r.width;
+    c.height = r.height;
+    c.getContext('2d')!.drawImage(await loadImg(img.url), r.x, r.y, r.width, r.height, 0, 0, r.width, r.height);
+    const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve, 'image/png'));
+    if (!blob) {
+      setError('The crop could not be created.');
+      return;
+    }
+    setDrawMode(null);
+    const base = (img.original?.name || img.name).replace(/\.[a-z0-9]+$/i, '');
+    await loadImage(new File([blob], `${base} (crop ${r.width}x${r.height}).png`, { type: 'image/png' }), side, img.original || img.file);
+    // ignore regions are in DEV pixels: move them with the crop, drop those outside it
+    if (side === 'dev')
+      setIgnoreRegions((prev) =>
+        prev
+          .map((g) => ({ ...g, x: g.x - r.x, y: g.y - r.y }))
+          .filter((g) => g.x < r.width && g.y < r.height && g.x + g.width > 0 && g.y + g.height > 0)
+      );
+  };
+  const undoCrop = (side: Side) => {
+    const o = images[side]?.original;
+    if (!o) return;
+    if (side === 'dev') setIgnoreRegions([]); // they were moved with the crop
+    void loadImage(o, side);
   };
 
   // ---------------------------------------------------------------- compare
@@ -416,7 +482,7 @@ const ScreenshotComparison: React.FC = () => {
       return;
     }
     setIsComparing(true);
-    setDrawMode(false);
+    setDrawMode(null);
     setError('');
     setResult(null);
     setSelectedId(null);
@@ -428,8 +494,10 @@ const ScreenshotComparison: React.FC = () => {
       scope: scopeList,
       text: {
         matching, caseSensitive, numericTolerance, minConfidence: ocrMinConf,
+        dateOrder, numberLocale, identifierMatching,
         ignoreFields: ignoreFieldsText.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
       },
+      layout: { minShiftPx, minShiftPercent }, redactPii,
       sensitivity, alignment: needsAlignment ? alignment : sizeMismatch ? 'none' : alignment, ignoreRegions, pageName, devLabel, prodLabel, expectedNotes,
       devId: dev.id, prodId: prod.id, aiConsent: aiConsent && !!aiInfo?.configured,
     }));
@@ -458,13 +526,15 @@ const ScreenshotComparison: React.FC = () => {
       }
       const r = data.result;
       setResult(r);
+      setEdits({});
+      setEditing(null);
       setReviews(Object.fromEntries(r.findings.map((f) => [f.id, f.reviewStatus])));
       setView(FIT);
       setViewMode('side');
       setProgress(
         r.status === 'alignment-required' ? 'Alignment required'
           : r.status === 'no-differences' ? 'No material differences within tolerance'
-          : `Comparison complete — ${r.summary.confirmedMismatches} mismatch(es), ${r.summary.uncertainItems} uncertain${r.pixelAnalysis ? `, ${r.summary.diffPercent}% of pixels changed` : ''}`
+          : `Comparison complete — ${r.summary.confirmedMismatches} mismatch(es), ${r.summary.uncertainItems} uncertain${showsPixels(r) ? `, ${r.summary.diffPercent}% of pixels changed` : ''}`
       );
     };
     xhr.onerror = () => {
@@ -481,9 +551,29 @@ const ScreenshotComparison: React.FC = () => {
     setResult(null);
     setReviews({});
     setSelectedId(null);
+    setEdits({});
+    setEditing(null);
     setIgnoreRegions([]);
-    setDrawMode(false);
+    setDrawMode(null);
     setAlignment('none');
+    // a fresh comparison must not inherit exclusions or tolerances from the previous one
+    setMatching(DEFAULT_TEXT_OPTIONS.matching);
+    setCaseSensitive(DEFAULT_TEXT_OPTIONS.caseSensitive);
+    setNumericTolerance(DEFAULT_TEXT_OPTIONS.numericTolerance);
+    setOcrMinConf(DEFAULT_TEXT_OPTIONS.minConfidence);
+    setDateOrder(DEFAULT_TEXT_OPTIONS.dateOrder);
+    setNumberLocale(DEFAULT_TEXT_OPTIONS.numberLocale);
+    setIdentifierMatching(DEFAULT_TEXT_OPTIONS.identifierMatching);
+    setIgnoreFieldsText('');
+    setMinShiftPx(DEFAULT_LAYOUT_OPTIONS.minShiftPx);
+    setMinShiftPercent(DEFAULT_LAYOUT_OPTIONS.minShiftPercent);
+    setRedactPii(false);
+    setSensitivity('normal');
+    setCatFilter(new Set());
+    setSevFilter('');
+    setReviewFilter('');
+    setStatusFilter('');
+    setMinConfidence(0);
     setPageName('');
     setExpectedNotes('');
     setAiConsent(false);
@@ -496,7 +586,12 @@ const ScreenshotComparison: React.FC = () => {
 
   // ---------------------------------------------------------------- findings
 
-  const findings = useMemo(() => (result ? result.findings.map((f) => ({ ...f, reviewStatus: reviews[f.id] || f.reviewStatus })) : []), [result, reviews]);
+  const findings = useMemo(
+    () => (result ? result.findings.map((f) => ({ ...applyReadingEdit(f, edits[f.id], result.settings.text), reviewStatus: reviews[f.id] || f.reviewStatus })) : []),
+    [result, reviews, edits]
+  );
+  // totals follow the reviewer's corrections
+  const totals = useMemo(() => summarizeFindings(findings, result?.scope || []), [findings, result]);
   const realFindings = findings.filter((f) => f.number > 0 || (f.category !== 'match' && !f.ignoredByRule));
   const ignoredFindings = findings.filter((f) => f.ignoredByRule);
   const filtered = realFindings.filter(
@@ -526,16 +621,60 @@ const ScreenshotComparison: React.FC = () => {
     setView({ zoom, cx: (b.x + b.width / 2) / cw, cy: Math.max(0.0001, (b.y + b.height / 2) / chh) });
   };
 
+  const saveEdit = () => {
+    if (!editing || !result) return;
+    const raw = result.findings.find((f) => f.id === editing.id);
+    if (!raw) return;
+    const change = (v: string, was: string | null | undefined) => (v.trim() === (was ?? '') ? undefined : v);
+    const e: ReadingEdit = { dev: change(editing.dev, raw.devValue), prod: change(editing.prod, raw.prodValue) };
+    setEdits((prev) => {
+      const n = { ...prev };
+      if (e.dev === undefined && e.prod === undefined) delete n[editing.id];
+      else n[editing.id] = e;
+      return n;
+    });
+    setEditing(null);
+  };
+
+  /** Landmark alignment: the PROD pane shows the same content as the DEV pane although PROD is offset/zoomed. */
+  const landmarks = result?.alignment.mode === 'landmarks' && dev && prod ? result.alignment : null;
+  const toProdView = (v: ViewState): ViewState => {
+    if (!landmarks || !dev || !prod || (v.zoom === 1 && v.cy === 0)) return v;
+    return {
+      zoom: (v.zoom * prod.width) / (dev.width * landmarks.prodScaleX),
+      cx: (v.cx * dev.width * landmarks.prodScaleX + landmarks.prodOffsetX) / prod.width,
+      cy: Math.max(0.0001, (v.cy * dev.height * landmarks.prodScaleY + landmarks.prodOffsetY) / prod.height),
+    };
+  };
+  const fromProdView = (v: ViewState): ViewState => {
+    if (!landmarks || !dev || !prod) return v;
+    return {
+      zoom: Math.max(1, (v.zoom * dev.width * landmarks.prodScaleX) / prod.width),
+      cx: (v.cx * prod.width - landmarks.prodOffsetX) / (dev.width * landmarks.prodScaleX),
+      cy: Math.max(0.0001, (v.cy * prod.height - landmarks.prodOffsetY) / (dev.height * landmarks.prodScaleY)),
+    };
+  };
+
   const setReview = (id: string, s: ShotReviewStatus) => setReviews((prev) => ({ ...prev, [id]: s }));
 
   // ---------------------------------------------------------------- exports
 
   const reportPayload = async () => {
     if (!result || !dev || !prod) return null;
-    const [devUrl, prodUrl] = await Promise.all([cleanDataUrl(dev.url), cleanDataUrl(prod.url)]);
+    const [devUrl, prodUrl] = await Promise.all([cleanDataUrl(dev.url, result.redaction.dev), cleanDataUrl(prod.url, result.redaction.prod)]);
     return {
       ...result,
+      // canvas copies are unmasked and only needed by the on-screen viewer
+      evidence: { diffPngBase64: result.evidence.diffPngBase64 },
       findings,
+      summary: {
+        ...result.summary,
+        byScope: totals.byScope,
+        mismatchesByCategory: totals.byCategory,
+        confirmedMismatches: totals.confirmedMismatches,
+        uncertainItems: totals.uncertainItems,
+        correctedReadings: findings.filter((f) => f.ocrReading).length,
+      },
       review: {
         reviewed: realFindings.filter((f) => f.reviewStatus !== 'needs-review').length,
         confirmedDefects: reviewCounts['confirmed-defect'] || 0,
@@ -554,6 +693,7 @@ const ScreenshotComparison: React.FC = () => {
         field: f.field ?? null,
         prod_value: f.prodValue ?? null,
         dev_value: f.devValue ?? null,
+        ocr_reading: f.ocrReading ?? null,
         expected_baseline: f.expectedBaseline ?? 'PROD screenshot',
         title: f.title,
         description: f.evidence,
@@ -569,7 +709,7 @@ const ScreenshotComparison: React.FC = () => {
         image_ids: f.imageIds,
       })),
       originals: {
-        note: "Original screenshots, re-encoded as PNG with metadata removed. Bounding boxes use each image's own pixel coordinates (top-left origin).",
+        note: "Original screenshots, re-encoded as PNG with metadata removed and recognized secrets/personal data masked. Bounding boxes use each image's own pixel coordinates (top-left origin).",
         dev: { name: dev.name, width: dev.width, height: dev.height, dataUrl: devUrl },
         prod: { name: prod.name, width: prod.width, height: prod.height, dataUrl: prodUrl },
       },
@@ -604,7 +744,7 @@ const ScreenshotComparison: React.FC = () => {
         return `<tr><td><span class="tag" style="background:${m.color}">${f.number || ''} ${esc(m.glyph)}</span><div class="m">${esc(f.code)}</div></td><td><b>${esc(f.title)}</b><div class="m">${esc(f.scope ? SHOT_SCOPE_INFO[f.scope].label : '—')} · ${esc(m.label)} · ${esc(STATUS[f.status].label)}${f.field ? ` · field “${esc(f.field)}”` : ''}${f.ignoredByRule ? ` · ignored by rule “${esc(f.ignoredByRule)}”` : ''}</div>${f.reviewNote ? `<div class="m">${esc(f.reviewNote)}</div>` : ''}</td><td>${f.devValue !== undefined ? `<b>${esc(f.devValue ?? '— (not found)')}</b>` : esc(f.devObservation)}</td><td>${f.prodValue !== undefined ? `<b>${esc(f.prodValue ?? '— (not found)')}</b>` : esc(f.prodObservation)}</td><td>${bb(f.devBbox)}</td><td>${bb(f.prodBbox)}</td><td>${esc(f.evidence)}${f.ai ? `<div class="ai">AI (advisory): ${esc(f.ai.explanation)}${f.ai.devText || f.ai.prodText ? `<br>DEV text: “${esc(f.ai.devText || '')}” · PROD text: “${esc(f.ai.prodText || '')}”` : ''}</div>` : ''}</td><td>${Math.round(f.confidence * 100)}%</td><td>${esc(f.severitySuggestion)}</td><td>${esc(REVIEW[f.reviewStatus])}</td></tr>`;
       })
       .join('');
-    const cats = Object.entries(result.summary.mismatchesByCategory).map(([k, v]) => `${esc(CAT[k as ShotCategory]?.label || k)}: ${v}`).join(' · ') || 'none';
+    const cats = Object.entries(totals.byCategory).map(([k, v]) => `${esc(CAT[k as ShotCategory]?.label || k)}: ${v}`).join(' · ') || 'none';
     const data = JSON.stringify({ ...p, originals: { note: p.originals.note } }).replace(/</g, '\\u003c');
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Two Screen Comparison — ${esc(result.pageName || 'report')}</title>
@@ -623,15 +763,17 @@ h1{margin:0 0 4px}h2{margin:28px 0 8px;border-bottom:1px solid #ddd;padding-bott
 <h2>Summary</h2>
 <table class="kv">
 <tr><td>Page</td><td>${esc(result.pageName || '—')}</td></tr>
-<tr><td>Result</td><td>${result.status === 'no-differences' ? 'No material differences within tolerance in the selected checks' : `${result.summary.confirmedMismatches} mismatch(es), ${result.summary.uncertainItems} uncertain item(s) needing review`}</td></tr>
+<tr><td>Result</td><td>${result.status === 'no-differences' ? 'No material differences within tolerance in the selected checks' : `${totals.confirmedMismatches} mismatch(es), ${totals.uncertainItems} uncertain item(s) needing review${totals.correctedMatches ? `, ${totals.correctedMatches} matched after a corrected reading` : ''}`}</td></tr>
 <tr><td>Data &amp; Text</td><td>${result.ocr.used ? `${result.summary.matchedItems} visible text item(s) matched · ${result.ocr.devTextItems} DEV / ${result.ocr.prodTextItems} PROD items read` : 'Not read'} — ${esc(result.ocr.note)}</td></tr>
-<tr><td>Changed pixels</td><td>${result.pixelAnalysis ? `${result.summary.diffPercent}% (similarity ${result.summary.similarityPercent}%), ${result.summary.identicalZones}/${result.summary.totalZones} screen zones identical` : 'Pixel diff skipped (different sizes, only Data &amp; Text selected)'}</td></tr>
+<tr><td>Changed pixels</td><td>${showsPixels(result) ? `${result.summary.diffPercent}% (similarity ${result.summary.similarityPercent}%), ${result.summary.identicalZones}/${result.summary.totalZones} screen zones identical` : 'Not reported (only Data &amp; Text selected)'}</td></tr>
 <tr><td>By category</td><td>${cats}</td></tr>
 <tr><td>Review</td><td>${p.review.reviewed} reviewed · ${p.review.confirmedDefects} confirmed defect(s) · ${p.review.expected} expected · ${p.review.falsePositives} false positive(s) · ${p.review.needsReview} need review</td></tr>
 <tr><td>${esc(result.devLabel)} image</td><td>${esc(dev.name)} — ${result.devDimensions.width}×${result.devDimensions.height}</td></tr>
 <tr><td>${esc(result.prodLabel)} image</td><td>${esc(prod.name)} — ${result.prodDimensions.width}×${result.prodDimensions.height}</td></tr>
 <tr><td>Alignment</td><td>${esc(result.alignment.description)}</td></tr>
-<tr><td>Tolerance</td><td>Sensitivity ${esc(result.settings.sensitivity)} · pixel threshold ${result.settings.pixelThreshold} · minimum region ${result.settings.minRegionPixels}px · anti-aliasing excluded</td></tr>
+<tr><td>Tolerance</td><td>Sensitivity ${esc(result.settings.sensitivity)} · pixel threshold ${result.settings.pixelThreshold} · minimum region ${result.settings.minRegionPixels}px · anti-aliasing excluded · layout shifts under ${result.settings.layout.minShiftPx}px or ${result.settings.layout.minShiftPercent}% suppressed</td></tr>
+<tr><td>Text matching</td><td>${esc(result.settings.text.matching)} · tolerance ±${result.settings.text.numericTolerance} · dates ${esc(result.settings.text.dateOrder)} · numbers ${esc(result.settings.text.numberLocale)} · IDs ${esc(result.settings.text.identifierMatching)}</td></tr>
+<tr><td>Redaction</td><td>${esc(result.redaction.note)}</td></tr>
 <tr><td>AI</td><td>${esc(result.ai.note)}${result.ai.model ? ` (model: ${esc(result.ai.model)})` : ''}</td></tr>
 ${result.expectedNotes ? `<tr><td>Expected differences (notes)</td><td>${esc(result.expectedNotes).replace(/\n/g, '<br>')}</td></tr>` : ''}
 </table>
@@ -639,7 +781,7 @@ ${result.warnings.map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join('')}
 <h2>Selected checks</h2>
 <div class="m">Only selected checks were run. “Not checked” means not run — it is not a pass.</div>
 <table><tr><th>Priority</th><th>Check</th><th>Status</th><th>Mismatches</th><th>Uncertain</th></tr>${SHOT_SCOPES.map((s) => {
-      const b = result.summary.byScope[s];
+      const b = totals.byScope[s];
       return `<tr><td>${SHOT_SCOPE_INFO[s].priority}</td><td>${esc(SHOT_SCOPE_INFO[s].label)}</td><td>${b.checked ? (b.findings ? 'Differences found' : 'No differences found') : '<b>Not checked</b>'}</td><td>${b.checked ? b.mismatches : '—'}</td><td>${b.checked ? b.uncertain : '—'}</td></tr>`;
     }).join('')}</table>
 <h2>Annotated screenshots</h2>
@@ -692,6 +834,8 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
     g.fillText(`${result.prodLabel} (Reference)`, di.naturalWidth + gap + 8, 27);
     g.drawImage(di, 0, head);
     g.drawImage(pi, di.naturalWidth + gap, head);
+    maskRects(g, result.redaction.dev, 0, head);
+    maskRects(g, result.redaction.prod, di.naturalWidth + gap, head);
     const draw = (b: ShotBBox, ox: number, f: ScreenshotFinding) => {
       const m = CAT[f.category];
       g.strokeStyle = m.color;
@@ -760,26 +904,26 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
           {img ? (
             <div
               className="relative inline-block max-h-full max-w-full"
-              style={{ cursor: side === 'dev' && drawMode ? 'crosshair' : 'default', touchAction: drawMode ? 'none' : 'auto' }}
+              style={{ cursor: drawSide === side ? 'crosshair' : 'default', touchAction: drawMode ? 'none' : 'auto' }}
               onPointerDown={(e) => {
-                if (side !== 'dev' || !drawMode) return;
+                if (drawSide !== side) return;
                 e.stopPropagation();
                 (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                const p = toSource(e);
+                const p = toSource(e, side);
                 setDraft({ x0: p.x, y0: p.y, x1: p.x, y1: p.y });
               }}
-              onPointerMove={(e) => { if (draft && side === 'dev') { const p = toSource(e); setDraft((d) => (d ? { ...d, x1: p.x, y1: p.y } : d)); } }}
-              onPointerUp={() => side === 'dev' && finishDraft()}
+              onPointerMove={(e) => { if (draft && drawSide === side) { const p = toSource(e, side); setDraft((d) => (d ? { ...d, x1: p.x, y1: p.y } : d)); } }}
+              onPointerUp={() => { if (drawSide === side) finishDraft(); }}
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img ref={side === 'dev' ? devPreviewImg : undefined} src={img.url} alt={`${side.toUpperCase()} screenshot`} draggable={false}
+              <img ref={side === 'dev' ? devPreviewImg : prodPreviewImg} src={img.url} alt={`${side.toUpperCase()} screenshot`} draggable={false}
                 className="block max-h-80 max-w-full object-contain" data-testid={`preview-${side}`} />
-              {(ignoreRegions.length > 0 || draft) && (side === 'dev' || !sizeMismatch) && (
+              {(ignoreRegions.length > 0 || draft) && (side === 'dev' || drawSide === 'prod' || !sizeMismatch) && (
                 <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox={`0 0 ${img.width} ${img.height}`} preserveAspectRatio="none">
-                  {ignoreRegions.map((r, i) => (
+                  {(side === 'dev' || !sizeMismatch) && ignoreRegions.map((r, i) => (
                     <rect key={i} x={r.x} y={r.y} width={r.width} height={r.height} fill="#3b82f633" stroke="#60a5fa" strokeWidth={2} strokeDasharray="5 3" vectorEffect="non-scaling-stroke" />
                   ))}
-                  {draft && side === 'dev' && (
+                  {draft && drawSide === side && (
                     <rect x={Math.min(draft.x0, draft.x1)} y={Math.min(draft.y0, draft.y1)} width={Math.abs(draft.x1 - draft.x0)} height={Math.abs(draft.y1 - draft.y0)}
                       fill="#facc1533" stroke="#facc15" strokeWidth={2} vectorEffect="non-scaling-stroke" />
                   )}
@@ -806,6 +950,14 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
               <button onClick={(e) => { e.stopPropagation(); setPreview(side); setPreviewZoom(1); }} className="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-zinc-800" aria-label={`Preview ${side}`}>
                 <Maximize2 className="h-3.5 w-3.5" /> Preview / zoom
               </button>
+              <button onClick={(e) => { e.stopPropagation(); setDrawMode((m) => (m === `crop-${side}` ? null : `crop-${side}`)); }} className={`flex items-center gap-1 rounded-lg px-2 py-1 ${drawMode === `crop-${side}` ? 'bg-yellow-400 text-black' : 'hover:bg-zinc-800'}`} data-testid={`crop-${side}`}>
+                <Crop className="h-3.5 w-3.5" /> {drawMode === `crop-${side}` ? 'Drag the area to keep' : 'Crop'}
+              </button>
+              {img.original && (
+                <button onClick={(e) => { e.stopPropagation(); undoCrop(side); }} className="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-zinc-800" data-testid={`uncrop-${side}`}>
+                  <Undo2 className="h-3.5 w-3.5" /> Undo crop
+                </button>
+              )}
               <button onClick={(e) => { e.stopPropagation(); inputRefs[side].current?.click(); }} className="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-zinc-800">
                 <RefreshCw className="h-3.5 w-3.5" /> Replace
               </button>
@@ -834,7 +986,7 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
           {(['dev', 'prod'] as Side[]).map((s) => {
             const im = images[s]!;
             return (
-              <ZoomPane key={s} srcW={im.width} srcH={im.height} view={view} setView={setView} testId={`viewer-${s}`}
+              <ZoomPane key={s} srcW={im.width} srcH={im.height} view={s === 'prod' ? toProdView(view) : view} setView={s === 'prod' ? (v) => setView(fromProdView(v)) : setView} testId={`viewer-${s}`}
                 label={s === 'dev' ? `${labelOf('dev')} (New Changes)` : `${labelOf('prod')} (Reference)`}>
                 {(scale) => (
                   <>
@@ -968,11 +1120,12 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
             </p>
             <div className="mt-3 flex flex-wrap gap-4">
               {([
+                ['landmarks', 'Auto-align by landmarks', 'Find scroll offset and zoom from text readable on both sides; only the shared area is compared. Needs OCR.'],
                 ['top-left', 'Align top-left', 'Compare the overlapping area; extra area is reported as a size difference. No resampling.'],
                 ['scale', 'Scale PROD to DEV', 'Resample PROD to DEV size (for different zoom/DPR). May add resampling noise.'],
               ] as const).map(([v, t, d]) => (
                 <label key={v} className={`flex max-w-sm cursor-pointer items-start gap-2 rounded-xl border p-3 ${alignment === v ? 'border-amber-400 bg-amber-900/30' : 'border-zinc-700'}`}>
-                  <input type="radio" name="alignment" checked={alignment === v} onChange={() => { setAlignment(v); setResult(null); }} className="mt-1" data-testid={`align-${v}`} />
+                  <input type="radio" name="alignment" checked={alignment === v} disabled={v === 'landmarks' && !ocrInfo?.available} onChange={() => { setAlignment(v); setResult(null); }} className="mt-1" data-testid={`align-${v}`} />
                   <span><b>{t}</b><br /><span className="text-xs text-zinc-400">{d}</span></span>
                 </label>
               ))}
@@ -1000,6 +1153,26 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
               </label>
               <label className="flex items-center gap-2 pt-6">
                 <input type="checkbox" checked={caseSensitive} onChange={(e) => { setCaseSensitive(e.target.checked); setResult(null); }} /> Case-sensitive
+              </label>
+              <label>Numeric dates
+                <select value={dateOrder} onChange={(e) => { setDateOrder(e.target.value as typeof dateOrder); setResult(null); }} className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2" data-testid="opt-date-order">
+                  <option value="auto">Ambiguous dates as text</option>
+                  <option value="dmy">Day/month/year</option>
+                  <option value="mdy">Month/day/year</option>
+                </select>
+              </label>
+              <label>Number format
+                <select value={numberLocale} onChange={(e) => { setNumberLocale(e.target.value as typeof numberLocale); setResult(null); }} className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2" data-testid="opt-number-locale">
+                  <option value="auto">Automatic</option>
+                  <option value="us">1,250.50</option>
+                  <option value="eu">1.250,50</option>
+                </select>
+              </label>
+              <label>Identifiers
+                <select value={identifierMatching} onChange={(e) => { setIdentifierMatching(e.target.value as typeof identifierMatching); setResult(null); }} className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2" data-testid="opt-identifiers">
+                  <option value="exact">Exact match</option>
+                  <option value="normalized">Ignore case</option>
+                </select>
               </label>
               <label className="md:col-span-4">Ignored fields (comma or new line; text or /regex/)
                 <input value={ignoreFieldsText} onChange={(e) => { setIgnoreFieldsText(e.target.value); setResult(null); }} placeholder="e.g. Last updated, Session ID, /^Welcome/"
@@ -1029,17 +1202,37 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
                 <option value="relaxed">Relaxed — ignore subtle shading (0.20)</option>
               </select>
             </label>
+            <label className="text-sm">Ignore layout shifts under (px)
+              <input type="number" min={0} step={1} value={minShiftPx} onChange={(e) => { setMinShiftPx(Math.max(0, Number(e.target.value) || 0)); setResult(null); }} className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2" data-testid="opt-shift-px" />
+            </label>
+            <label className="text-sm">Ignore layout shifts under (% of the screen)
+              <input type="number" min={0} max={100} step="any" value={minShiftPercent} onChange={(e) => { setMinShiftPercent(Math.max(0, Number(e.target.value) || 0)); setResult(null); }} className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2" data-testid="opt-shift-pct" />
+            </label>
+            {!sizeMismatch && (
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={alignment === 'landmarks'} disabled={!ocrInfo?.available} onChange={(e) => { setAlignment(e.target.checked ? 'landmarks' : 'none'); setResult(null); }} className="mt-1" data-testid="align-auto" />
+                <span>Auto-align by landmarks
+                  <span className="block text-xs text-zinc-500">For screenshots taken at different scroll positions. With only Data &amp; Text selected this happens automatically.</span>
+                </span>
+              </label>
+            )}
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" checked={redactPii} onChange={(e) => { setRedactPii(e.target.checked); setResult(null); }} className="mt-1" data-testid="opt-redact" />
+              <span>Redact personal data in the report
+                <span className="block text-xs text-zinc-500">Emails, phone, card and ID numbers recognized by OCR are removed from findings and masked in exports. Recognized passwords, tokens and keys always are.</span>
+              </span>
+            </label>
           </div>
 
           <div className="mt-4 rounded-xl border border-zinc-800 p-3">
             <div className="flex flex-wrap items-center gap-3">
               <button
                 disabled={!dev}
-                onClick={() => setDrawMode((d) => !d)}
-                className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm ${drawMode ? 'bg-yellow-400 text-black' : 'bg-zinc-800 hover:bg-zinc-700'} disabled:opacity-40`}
+                onClick={() => setDrawMode((d) => (d === 'ignore' ? null : 'ignore'))}
+                className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm ${drawMode === 'ignore' ? 'bg-yellow-400 text-black' : 'bg-zinc-800 hover:bg-zinc-700'} disabled:opacity-40`}
                 data-testid="draw-ignore"
               >
-                <MousePointerSquareDashed className="h-4 w-4" /> {drawMode ? 'Drawing: drag on the DEV image (click to stop)' : 'Add ignore region'}
+                <MousePointerSquareDashed className="h-4 w-4" /> {drawMode === 'ignore' ? 'Drawing: drag on the DEV image (click to stop)' : 'Add ignore region'}
               </button>
               <span className="text-xs text-zinc-500">Exclude clocks, timestamps, avatars or rotating banners. Regions use DEV pixel coordinates and are logged in the report.</span>
             </div>
@@ -1102,7 +1295,7 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
             )}
 
             {result.status === 'alignment-required' ? (
-              <div className="rounded-2xl border border-amber-500/60 bg-amber-950/30 p-6 text-amber-200">Alignment required — choose an option above and compare again.</div>
+              <div className="rounded-2xl border border-amber-500/60 bg-amber-950/30 p-6 text-amber-200">Alignment required. {result.alignment.description}</div>
             ) : (
               <>
                 {result.status === 'no-differences' && (
@@ -1113,7 +1306,7 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
                       <div className="text-sm text-emerald-100/70">
                         Checked: {result.scope.map((s) => SHOT_SCOPE_INFO[s].label).join(', ')}
                         {result.ocr.used ? ` · ${result.summary.matchedItems} visible text items matched` : ''}
-                        {result.pixelAnalysis ? ` · ${result.summary.similarityPercent}% pixel similarity at “${result.settings.sensitivity}” sensitivity` : ''}
+                        {showsPixels(result) ? ` · ${result.summary.similarityPercent}% pixel similarity at “${result.settings.sensitivity}” sensitivity` : ''}
                         {result.ignoredLog.length + result.ignoredFields.length ? ` · ${result.ignoredLog.length + result.ignoredFields.length} ignore rule(s) applied` : ''}. Unchecked categories were not run. A visual match does not prove functional correctness.
                       </div>
                     </div>
@@ -1122,7 +1315,7 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
 
                 <div className="mb-4 grid grid-cols-1 gap-2 md:grid-cols-5" data-testid="scope-summary">
                   {SHOT_SCOPES.map((s) => {
-                    const b = result.summary.byScope[s];
+                    const b = totals.byScope[s];
                     const info = SHOT_SCOPE_INFO[s];
                     return (
                       <div key={s} data-testid={`scope-summary-${s}`} data-checked={b.checked ? 'true' : 'false'}
@@ -1138,10 +1331,10 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
 
                 <div className="mb-6 grid grid-cols-2 gap-3 md:grid-cols-5" data-testid="summary">
                   {[
-                    ['Confirmed mismatches', String(result.summary.confirmedMismatches)],
-                    ['Uncertain / needs review', String(result.summary.uncertainItems)],
-                    ['Matched text items', result.ocr.used ? String(result.summary.matchedItems) : '—'],
-                    result.pixelAnalysis ? ['Pixels changed', `${result.summary.diffPercent}%`] : ['Ignored items', String(result.ignoredLog.length + result.ignoredFields.reduce((n, f) => n + f.devItems.length + f.prodItems.length, 0))],
+                    ['Confirmed mismatches', String(totals.confirmedMismatches)],
+                    ['Uncertain / needs review', String(totals.uncertainItems)],
+                    ['Matched text items', result.ocr.used ? String(result.summary.matchedItems + totals.correctedMatches) : '—'],
+                    showsPixels(result) ? ['Pixels changed', `${result.summary.diffPercent}%`] : ['Ignored items', String(result.ignoredLog.length + result.ignoredFields.reduce((n, f) => n + f.devItems.length + f.prodItems.length, 0))],
                     ['Reviewed', `${realFindings.filter((f) => f.reviewStatus !== 'needs-review').length}/${realFindings.length}`],
                   ].map(([k, v]) => (
                     <div key={k} className="rounded-2xl border border-zinc-800 bg-zinc-900 p-4">
@@ -1152,7 +1345,7 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
                 </div>
 
                 <div className="mb-4 flex flex-wrap items-center gap-2 text-xs">
-                  {Object.entries(result.summary.mismatchesByCategory).map(([k, v]) => (
+                  {Object.entries(totals.byCategory).map(([k, v]) => (
                     <span key={k} className="rounded-full px-3 py-1 font-semibold text-black" style={{ background: CAT[k as ShotCategory]?.color }}>{CAT[k as ShotCategory]?.glyph} {CAT[k as ShotCategory]?.label}: {v}</span>
                   ))}
                   {(['confirmed-defect', 'expected', 'false-positive'] as ShotReviewStatus[]).map((s) => (reviewCounts[s] ? <span key={s} className="rounded-full bg-zinc-800 px-3 py-1">{REVIEW[s]}: {reviewCounts[s]}</span> : null))}
@@ -1161,7 +1354,7 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
 
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex rounded-xl bg-zinc-900 p-1 text-sm" role="tablist">
-                    {([['side', 'Side by side'], ['overlay', 'Overlay'], ['slider', 'Before/after slider'], ['diff', 'Diff map']] as const).filter(([m]) => m === 'side' || result.pixelAnalysis).map(([m, t]) => (
+                    {([['side', 'Side by side'], ['overlay', 'Overlay'], ['slider', 'Before/after slider'], ['diff', 'Diff map']] as const).filter(([m]) => m === 'side' || (m === 'diff' ? showsPixels(result) : result.pixelAnalysis)).map(([m, t]) => (
                       <button key={m} role="tab" aria-selected={viewMode === m} onClick={() => setViewMode(m)} data-testid={`mode-${m}`}
                         className={`rounded-lg px-3 py-1.5 ${viewMode === m ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-white'}`}>{t}</button>
                     ))}
@@ -1238,6 +1431,9 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
                     <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900 p-4 text-xs text-zinc-400" data-testid="ocr-note">
                       <div className="mb-1 font-semibold text-zinc-300">Text reading (OCR)</div>{result.ocr.note}
                     </div>
+                    <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900 p-4 text-xs text-zinc-400" data-testid="redaction-note">
+                      <div className="mb-1 font-semibold text-zinc-300">Redaction</div>{result.redaction.note}
+                    </div>
                     <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900 p-4 text-xs text-zinc-400" data-testid="ai-note">
                       <div className="mb-1 font-semibold text-zinc-300">AI</div>{result.ai.note}
                     </div>
@@ -1288,6 +1484,34 @@ ${result.ignoredFields.length ? `<h2>Ignored fields</h2><div class="m">Configure
                                   <div className="mt-2 grid grid-cols-1 gap-1 text-xs md:grid-cols-2">
                                     <div><span className="text-emerald-400">{labelOf('dev')}:</span> {f.devObservation}</div>
                                     <div><span className="text-sky-400">{labelOf('prod')}:</span> {f.prodObservation}</div>
+                                  </div>
+                                )}
+                                {f.devValue !== undefined && f.prodValue !== undefined && !/\[redacted/.test(`${f.devValue}${f.prodValue}`) && (
+                                  <div className="mt-2 text-xs" onClick={(e) => e.stopPropagation()}>
+                                    {editing?.id === f.id ? (
+                                      <form className="flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); saveEdit(); }}>
+                                        {(['dev', 'prod'] as Side[]).map((s) => (
+                                          <label key={s}>{labelOf(s)} reading
+                                            <input value={editing[s]} onChange={(e) => setEditing({ ...editing, [s]: e.target.value })} placeholder="(not visible)" data-testid={`edit-${s}-${f.number}`}
+                                              className="mt-0.5 block w-52 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono" />
+                                          </label>
+                                        ))}
+                                        <button type="submit" className="rounded-lg bg-white px-3 py-1 text-black" data-testid={`edit-save-${f.number}`}>Save</button>
+                                        <button type="button" onClick={() => setEditing(null)} className="rounded-lg px-2 py-1 text-zinc-400 hover:text-white">Cancel</button>
+                                      </form>
+                                    ) : (
+                                      <div className="flex flex-wrap items-center gap-2 text-zinc-400">
+                                        <button onClick={() => setEditing({ id: f.id, dev: f.devValue ?? '', prod: f.prodValue ?? '' })} className="flex items-center gap-1 rounded-lg border border-zinc-700 px-2 py-0.5 hover:text-white" data-testid={`edit-${f.number}`}>
+                                          <Pencil className="h-3 w-3" /> Correct reading
+                                        </button>
+                                        {f.ocrReading && (
+                                          <>
+                                            <span data-testid={`ocr-raw-${f.number}`}>OCR read: DEV “{f.ocrReading.dev ?? '—'}”, PROD “{f.ocrReading.prod ?? '—'}”</span>
+                                            <button onClick={() => setEdits((p) => { const n = { ...p }; delete n[f.id]; return n; })} className="hover:text-white">Undo</button>
+                                          </>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
                                 {f.pageSection && <div className="mt-1 text-xs text-zinc-500">Section: {f.pageSection}</div>}

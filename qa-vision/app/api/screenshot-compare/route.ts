@@ -4,6 +4,7 @@ import {
   compareScreenshots,
   ScreenshotInputError,
   sanitizeIgnoreRegions,
+  sanitizeLayoutOptions,
   sanitizeScope,
   sanitizeTextOptions,
   type CompareShotOptions,
@@ -22,8 +23,10 @@ export const dynamic = 'force-dynamic';
  * POST multipart/form-data: devImage, prodImage (files), options (JSON string, optional):
  *   { scope: ['data_text'|'images_diagrams'|'css_styling'|'alignment_layout'|'form_states'] (default ['data_text'];
  *       an empty list is rejected),
- *     text: { matching: 'normalized'|'strict', caseSensitive, numericTolerance, minConfidence, ignoreFields: string[] },
- *     sensitivity, pixelThreshold, alignment: 'none'|'top-left'|'scale', ignoreRegions: [{label,x,y,width,height}],
+ *     text: { matching: 'normalized'|'strict', caseSensitive, numericTolerance, minConfidence, ignoreFields: string[],
+ *       dateOrder: 'auto'|'mdy'|'dmy', numberLocale: 'auto'|'us'|'eu', identifierMatching: 'exact'|'normalized' },
+ *     layout: { minShiftPx, minShiftPercent }, redactPii: boolean,
+ *     sensitivity, pixelThreshold, alignment: 'none'|'top-left'|'scale'|'landmarks', ignoreRegions: [{label,x,y,width,height}],
  *     pageName, devLabel, prodLabel, expectedNotes, devId, prodId, aiConsent: boolean }
  */
 async function fileBuffer(entry: FormDataEntryValue | null): Promise<Buffer | null> {
@@ -65,9 +68,11 @@ export async function POST(request: NextRequest) {
   const opts: CompareShotOptions = {
     scope,
     text: sanitizeTextOptions(raw.text),
+    layout: sanitizeLayoutOptions(raw.layout),
+    redactPii: raw.redactPii === true,
     sensitivity: raw.sensitivity === 'strict' || raw.sensitivity === 'relaxed' ? raw.sensitivity : 'normal',
     pixelThreshold: typeof raw.pixelThreshold === 'number' ? raw.pixelThreshold : undefined,
-    alignment: raw.alignment === 'top-left' || raw.alignment === 'scale' ? raw.alignment : 'none',
+    alignment: raw.alignment === 'top-left' || raw.alignment === 'scale' || raw.alignment === 'landmarks' ? raw.alignment : 'none',
     ignoreRegions: sanitizeIgnoreRegions(raw.ignoreRegions),
     pageName: typeof raw.pageName === 'string' ? raw.pageName : undefined,
     devLabel: typeof raw.devLabel === 'string' ? raw.devLabel : undefined,
